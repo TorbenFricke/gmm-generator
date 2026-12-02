@@ -15,7 +15,8 @@ For every variant the script
    critical point and saves results and a percentile plot.
 
 It also plots the winter week with the highest combined peak of all variants in one figure, and
-writes ``summary.csv``.
+writes ``summary.csv`` and ``gm_variants.xlsx`` (all GMs, one row per variant, in the layout of
+``grid-gmm --save-xlsx``).
 
 Usage:
     python profile_variants/generate_variant_gms.py INPUT.csv [--output-dir DIR] [--week YYYY-MM-DD]
@@ -39,11 +40,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from grid_gmm.config import save_config_to_json  # noqa: E402
+from grid_gmm.factors import FactorProfiles  # noqa: E402
 from grid_gmm.model import GaussianComponent  # noqa: E402
 from grid_gmm.plotting import plot_percentiles_per_connection  # noqa: E402
 from grid_gmm.profile_fitter import ProfileFitSummary, _parse_timestamp, fit_gm_from_year_profile  # noqa: E402
 from grid_gmm.reporting import save_results_to_csv  # noqa: E402
 from grid_gmm.simulation import MonteCarloEngine  # noqa: E402
+from grid_gmm.xlsx_export import save_models_to_xlsx  # noqa: E402
 
 SIMULTANEITY = 0.7  # g_inf: profile peak / P_max of one household
 PEAK_P_ON = 1.0  # p(on) at the profile peak
@@ -53,6 +56,7 @@ VARIANT_COLUMN = "profile_variant"
 DATETIME_COLUMN = "datetime"
 VALUE_COLUMN = "value"
 
+XLSX_NAME = "gm_variants.xlsx"
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 
@@ -239,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Read {len(variants)} profile variant(s) from {args.input}")
 
     fitted: list[FittedVariant] = []
+    xlsx_models: list[tuple[GaussianComponent, FactorProfiles, str | None]] = []
     used_slugs: set[str] = set()
     summary_rows = []
     for variant in variants:
@@ -258,6 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         config_path = out / "configs" / f"{slug}.json"
         save_config_to_json(component, factors, config_path)
         fitted.append(FittedVariant(variant, component, summary, config_path))
+        xlsx_models.append((component, factors, variant.name))
 
         critical = factors.find_critical_point()
         summary_rows.append(
@@ -295,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
         writer.writeheader()
         writer.writerows(summary_rows)
     print(f"Summary: {summary_path}")
+    xlsx_path = save_models_to_xlsx(xlsx_models, out / XLSX_NAME)
+    print(f"All GMs as xlsx ({len(xlsx_models)} rows): {xlsx_path}")
 
     times = {fv.variant.name: local_times(fv.variant.timestamps, args.timezone) for fv in fitted}
     monday = week_start(args.week) if args.week else pick_winter_week(fitted, times)

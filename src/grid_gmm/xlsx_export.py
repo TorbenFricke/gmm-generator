@@ -98,15 +98,32 @@ def save_model_to_xlsx(
     Args:
         name: Model name; defaults to the component name. Its first word becomes the indicator.
     """
+    return save_models_to_xlsx([(component, factors, name)], filepath)
+
+
+def save_models_to_xlsx(
+    models: Sequence[tuple[GaussianComponent, FactorProfiles, str | None]],
+    filepath: str | Path,
+) -> Path:
+    """Write several models as one xlsx sheet: a header row and one data row per model, in order.
+
+    Each entry is ``(component, factors, name)``; a ``None`` name uses the component name.
+    """
+    if not models:
+        raise ValueError("No models to export")
     columns = xlsx_columns()
-    row = xlsx_row(component, factors, name if name is not None else component.name)
-    unknown = set(row) - set(columns)
-    if unknown:  # pragma: no cover - guards against layout/row drift
-        raise ValueError(f"Row has columns that are not in the layout: {sorted(unknown)}")
+    known = set(columns)
+    rows: list[list[CellValue]] = [list(columns)]
+    for component, factors, name in models:
+        row = xlsx_row(component, factors, name if name is not None else component.name)
+        unknown = set(row) - known
+        if unknown:  # pragma: no cover - guards against layout/row drift
+            raise ValueError(f"Row has columns that are not in the layout: {sorted(unknown)}")
+        rows.append([row.get(col) for col in columns])
 
     path = Path(filepath)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_single_sheet(path, [list(columns), [row.get(col) for col in columns]])
+    _write_single_sheet(path, rows)
     return path
 
 
