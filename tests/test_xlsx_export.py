@@ -10,7 +10,7 @@ import pytest
 from grid_gmm.cli import main
 from grid_gmm.factors import FactorProfiles
 from grid_gmm.model import GaussianComponent
-from grid_gmm.xlsx_export import model_name_from_path, save_model_to_xlsx, xlsx_columns
+from grid_gmm.xlsx_export import model_name_from_path, save_model_to_xlsx, save_models_to_xlsx, xlsx_columns
 
 _NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
@@ -85,3 +85,24 @@ def test_cli_save_xlsx_uses_input_file_name(tmp_path: Path, profile_csv: Path):
     values = _as_dict(xlsx)
     assert values["Name"] == model_name_from_path(profile_csv)
     assert values["Indicator"] == values["Name"].split()[0]
+
+
+def test_multiple_models_one_row_each(tmp_path: Path):
+    factors = FactorProfiles([1.0] * 12, [0.5] * 96, [0.25] * 96)
+    models = [
+        (GaussianComponent(p_max=3.0, mu_ratio=0.7, sigma_ratio=0.1, name="HP Terrace"), factors, None),
+        (GaussianComponent(p_max=5.0, mu_ratio=0.6, sigma_ratio=0.2), factors, "HP Detached"),
+    ]
+    path = save_models_to_xlsx(models, tmp_path / "all.xlsx")
+
+    header, *data = _read_rows(path)
+    assert len(data) == 2
+    rows = [{header[col]: row[col] for col in row} for row in data]
+    assert [r["Name"] for r in rows] == ["HP Terrace", "HP Detached"]
+    assert [r["Indicator"] for r in rows] == ["HP", "HP"]
+    assert [float(r["Average[1]"]) for r in rows] == pytest.approx([70.0, 60.0])
+    assert [float(r["Deviation[1]"]) for r in rows] == pytest.approx([10.0, 20.0])
+    assert float(rows[1]["Weekend[1,96]"]) == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match="No models"):
+        save_models_to_xlsx([], tmp_path / "empty.xlsx")

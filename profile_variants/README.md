@@ -62,6 +62,7 @@ In `--output-dir`, with variant names made file-safe:
 | --- | --- |
 | `winter_week_<monday>.png` | all variants over the winter week: load in kW (top) and load relative to each variant's annual peak, i.e. $p(\text{on}, t)$ (bottom) |
 | `summary.csv` | one row per variant: unit, resolution, annual energy, $P_{\text{peak}}$, $P_{\max}$, $\mu$, $\sigma$, mean active load, critical point |
+| `gm_variants.xlsx` | all GMs in one sheet, one row per variant, in the layout of `grid-gmm --save-xlsx`: `Name` is the variant name, `Average[1]` and `Deviation[1]` are $\mu$ and $\sigma$ in percent of $P_{\max}$, `Workday`/`Weekend`/`Month[1,*]` are the factors. The layout has no $P_{\max}$ column; take it from `summary.csv` |
 | `configs/<variant>.json` | GM config, loadable with `grid-gmm --config` |
 | `profiles/<variant>.csv` | the variant as a `timestamp, consumption_kw` profile |
 | `results/<variant>.{csv,meta.json,png}` | Monte Carlo percentiles per connection count at the critical point |
