@@ -112,6 +112,24 @@ waarden. De spreiding in laadvermogen strijkt die trap glad.
 
 De voorbeeld-GM is bedoeld om de aanpakken te vergelijken; het is geen gekalibreerd EV-model.
 
+**Als xlsx.** Het script exporteert de GM naar [`results/ev_gm.xlsx`](results/ev_gm.xlsx), in de
+layout van `grid-gmm --save-xlsx`, met twee rijen:
+
+| Rij | `Name` | `Average[1]` ($\mu$) | `Deviation[1]` ($\sigma$) | `Workday`/`Weekend[1,*]` | `Month[1,*]` | $p(\text{on})$ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | EV zonder q | 100 % | 29,0 % | 0,118 | 1 | 0,118 |
+| 2 | EV q=0.6 | 100 % | 29,0 % | 0,118 | 0,6 | 0,071 |
+
+- **Zonder q**: de GM van één EV-aansluiting. Gebruik deze voor huizen die zeker een EV hebben, of
+  voor aanpak B (een vast aantal EV-aansluitingen).
+- **Met q**: aanpak A. De maandfactoren zijn met $q = 0{,}6$ vermenigvuldigd, zodat
+  $p(\text{on}) = 0{,}6 \cdot 0{,}118 = 0{,}071$ en de GM voor elk huis geldt, met of zonder EV.
+- $\mu$ en $\sigma$ staan in procent van $P_{\max}$. De layout heeft geen kolom voor $P_{\max}$;
+  die is 11 kW.
+- De voorbeeld-GM beschrijft alleen het piekmoment. Alle 96 kwartierfactoren zijn daarom gelijk
+  (0,118), dus $p(\text{on})$ is op elk moment van de dag gelijk aan de piekwaarde. Voor een echt
+  dagprofiel moeten de kwartierfactoren uit een laadprofiel komen.
+
 ## 4. Resultaten
 
 Vermogen per huis (kW) op het piekmoment, gedeeld door **alle** $N$ huizen, met
@@ -186,5 +204,5 @@ python ev_penetration/compare_penetration.py
 
 Opties: `--penetration` (standaard 0,6), `--runs` (standaard 200.000) en `--seed` (standaard 42).
 De verdeling van laadvermogens staat als `CHARGING_POWER_MIX` bovenin het script. Het script
-schrijft een CSV en een grafiek naar `ev_penetration/results/`, en de tabel uit sectie 2 naar
-`ev_penetration_p_on_sensitivity.csv`.
+schrijft een CSV en een grafiek naar `ev_penetration/results/`, de tabel uit sectie 2 naar
+`ev_penetration_p_on_sensitivity.csv`, en de GM met en zonder q naar `ev_gm.xlsx`.
