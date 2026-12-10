@@ -21,6 +21,8 @@ For ``N`` houses and a penetration ``q`` (default 0.6), at the peak time step:
 In both cases the total is divided by ``N`` (all houses), so the values are per house. A run with
 an EV in every house (``q = 1``) is added as reference. Writes a CSV and a plot to ``results/``, and
 ``ev_penetration_p_on_sensitivity.csv`` with the P99 difference between A and B for several p(on).
+The EV GM is also exported to ``ev_gm.xlsx`` in the layout of ``grid-gmm --save-xlsx``, with one row
+without penetration (one EV) and one row with the month factors multiplied by ``q`` (approach A).
 
 Usage:
     python ev_penetration/compare_penetration.py [--penetration 0.6] [--runs 200000]
@@ -45,6 +47,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from grid_gmm.factors import FactorProfiles  # noqa: E402
 from grid_gmm.model import GaussianComponent  # noqa: E402
 from grid_gmm.simulation import DEFAULT_CONNECTIONS, MonteCarloEngine  # noqa: E402
+from grid_gmm.xlsx_export import save_models_to_xlsx  # noqa: E402
 
 EV_P_MAX_KW = 11.0
 EV_PEAK_KW = 1.0  # diversified peak per EV (N -> infinity)
@@ -153,6 +156,26 @@ def p_on_sensitivity(model: EvModel, penetration: float, runs: int, seed: int) -
     return rows
 
 
+def ev_factors(model: EvModel, penetration: float = 1.0) -> FactorProfiles:
+    """Flat factors: ``p(on) = month factor * interval factor = penetration * p(on) at the peak``.
+
+    The example GM only defines the peak, so p(on) is the same at every time step. The penetration
+    goes into the month factors (approach A), the interval factors hold the peak p(on) of one EV.
+    """
+    return FactorProfiles([penetration] * 12, [model.peak_p_on] * 96, [model.peak_p_on] * 96)
+
+
+def export_xlsx(model: EvModel, penetration: float, results_dir: Path) -> Path:
+    """Write the EV GM as one xlsx with two rows: without penetration (one EV) and with ``p(on) * q`` (approach A)."""
+    return save_models_to_xlsx(
+        [
+            (model.component, ev_factors(model), "EV zonder q"),
+            (model.component, ev_factors(model, penetration), f"EV q={penetration:g}"),
+        ],
+        results_dir / "ev_gm.xlsx",
+    )
+
+
 def write_csv(rows: list[dict[str, float]], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -230,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     sensitivity = p_on_sensitivity(model, args.penetration, args.runs, args.seed)
     sens_path = write_csv(sensitivity, Path(stem).with_name("ev_penetration_p_on_sensitivity.csv"))
     print(f"p(on) sensitivity: {sens_path}")
+    print(f"GM as xlsx:        {export_xlsx(model, args.penetration, Path(stem).parent)}")
     print(f"\n{'N':>4} {'EVs B':>5} | {'A P95':>6} {'A P99':>6} | {'B P95':>6} {'B P99':>6} | {'all P99':>7}")
     for r in rows:
         print(
