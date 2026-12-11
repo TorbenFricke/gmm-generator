@@ -1,32 +1,35 @@
 """Plot the power distribution of every GM in a network at one time stamp.
 
-For one connection, every GM component is on with probability ``f`` (day factor x month factor at
-that time) and then draws ``N(mu, sigma^2)``; the trend is added as a constant. The distribution of
-the connection's power is therefore a mixture over all on/off combinations of its components: the
-combination "all off" is a point mass at the trend value (0 kW without a trend), the others are normal
-distributions. All GMs (type and P) used in the network are overlaid in one plot of one connection:
-power on the x axis, the chance per power bin on the y axis, with the same bins for every GM. The
-area under each line is the chance that the GM is on at that moment (P(on) per component is in the
-legend); the chance that it is completely off is marked with a triangle on top of the plot.
+For one connection, every GM component is on with probability ``p(on)`` (day factor x month factor
+at that time) and then draws its load from the same truncated normal distribution as the calculation
+and the engine (:class:`simultaneous_power.ActiveLoad`: a load is limited to ``[0, P]``); the trend is
+added as a constant. The components are independent, so the distribution of the connection's power
+is the convolution of the per-component distributions; it is computed numerically on a fine grid.
+The combination "all components off" is a point mass at the trend value (0 kW without a trend).
+
+All GMs (type and P) used in the network are overlaid in one plot of one connection: power on the x
+axis, the chance per power bin on the y axis, with the same bins for every GM. The area under each
+line is the chance that the GM is on at that moment (P(on) per component is in the legend); the
+chance that it is completely off is marked with a triangle on top of the plot.
 """
 
 from __future__ import annotations
 
-import itertools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.stats import norm
-from simultaneous_power import DAY_TYPES, PERCENT, GmKey, GmType, TimeStep
+from simultaneous_power import DAY_TYPES, ActiveLoad, GmKey, GmType, TimeStep
 
-#: Number of power bins.
+#: Number of power bins in the plot.
 NUM_BINS = 300
-#: The x range covers every normal part of the mixture up to this many standard deviations.
+#: Grid points per plot bin for the numerical convolution.
+FINE_PER_BIN = 10
+#: An untruncated side of a load is shown up to this many standard deviations from ``mu``.
 RANGE_SIGMAS = 4.0
 #: Opacity of the fill under each line.
 FILL_ALPHA = 0.08
@@ -38,13 +41,6 @@ def time_step_from_datetime(moment: datetime) -> TimeStep:
     return TimeStep(day_type, moment.month, (moment.hour * 60 + moment.minute) // 15)
 
 
-@dataclass(frozen=True)
-class MixturePart:
-    weight: float
-    mean_kw: float
-    sd_kw: float
-
-
 def _index(step: TimeStep) -> tuple[int, int, int]:
     return (DAY_TYPES.index(step.day_type), step.month - 1, step.interval)
 
@@ -54,52 +50,81 @@ def on_probabilities(gm: GmType, step: TimeStep) -> list[float]:
     return [float(c.on_probability()[_index(step)]) for c in gm.components]
 
 
-def connection_distribution(gm: GmType, p_kw: float | None, step: TimeStep) -> list[MixturePart]:
-    """Power distribution of one connection at ``step`` as a mixture of normals (sd 0 = point mass)."""
-    scale = p_kw / PERCENT if p_kw is not None else 1.0
-    offset = float(gm.trend.values()[_index(step)]) * scale if gm.trend is not None else 0.0
-    probabilities = on_probabilities(gm, step)
-
-    parts = []
-    for states in itertools.product((False, True), repeat=len(gm.components)):
-        weight = math.prod(p if on else 1.0 - p for p, on in zip(probabilities, states))
-        if weight <= 0.0:
-            continue
-        on = [c for c, is_on in zip(gm.components, states) if is_on]
-        mean = offset + sum(c.average for c in on) * scale
-        sd = math.sqrt(sum(c.deviation**2 for c in on)) * abs(scale)
-        parts.append(MixturePart(weight, mean, sd))
-    return parts
-
-
-def power_range(parts: Sequence[MixturePart]) -> tuple[float, float]:
-    """Power range (kW) that covers 0 and every normal part up to ``RANGE_SIGMAS`` standard deviations."""
-    low = min([p.mean_kw - RANGE_SIGMAS * p.sd_kw for p in parts] + [0.0])
-    high = max([p.mean_kw + RANGE_SIGMAS * p.sd_kw for p in parts] + [0.0])
+def load_range(load: ActiveLoad) -> tuple[float, float]:
+    """Finite range (kW) of a load while on: its bounds, or ``RANGE_SIGMAS`` from ``mu`` where unbounded."""
+    if load.deterministic:
+        return load.mean(), load.mean()
+    low = load.lower if np.isfinite(load.lower) else load.mu - RANGE_SIGMAS * load.sigma
+    high = load.upper if np.isfinite(load.upper) else load.mu + RANGE_SIGMAS * load.sigma
     return low, high
 
 
-def binned_probability(
-    parts: Sequence[MixturePart], edges: np.ndarray | None = None, num_bins: int = NUM_BINS
-) -> tuple[np.ndarray, np.ndarray, dict[float, float]]:
-    """Bin edges (kW), the chance per bin of the normal parts, and the point masses (kW -> chance).
+def connection_range(gm: GmType, p_kw: float | None, step: TimeStep) -> tuple[float, float]:
+    """Range (kW) of the power of one connection at ``step``, including "all off"."""
+    offset = float(gm.trend_kw(p_kw)[_index(step)])
+    low = high = offset
+    for comp in gm.components:
+        lo, hi = load_range(ActiveLoad.of(comp, p_kw))
+        low, high = low + min(lo, 0.0), high + max(hi, 0.0)
+    return low, high
 
-    Without ``edges`` the bins span :func:`power_range`. Bins and point masses together add up to 1
-    (up to the tails outside the bins).
+
+@dataclass(frozen=True)
+class GridDistribution:
+    """Power distribution of one connection on the grid ``power_kw``: ``chance`` per grid point.
+
+    ``off_chance`` of it is the point mass "all components off" at ``off_kw`` (also in ``chance``).
     """
-    if edges is None:
-        low, high = power_range(parts)
-        if high - low < 1e-9:
-            low, high = low - 0.5, high + 0.5
-        edges = np.linspace(low, high, num_bins + 1)
-    chance = np.zeros(len(edges) - 1)
-    atoms: dict[float, float] = {}
-    for part in parts:
-        if part.sd_kw <= 0.0:
-            atoms[part.mean_kw] = atoms.get(part.mean_kw, 0.0) + part.weight
-        else:
-            chance += part.weight * np.diff(norm.cdf(edges, loc=part.mean_kw, scale=part.sd_kw))
-    return edges, chance, atoms
+
+    power_kw: np.ndarray
+    chance: np.ndarray
+    off_kw: float
+    off_chance: float
+
+    def continuous(self) -> np.ndarray:
+        """``chance`` without the point mass "all components off"."""
+        chance = self.chance.copy()
+        chance[int(np.argmin(np.abs(self.power_kw - self.off_kw)))] -= self.off_chance
+        return np.clip(chance, 0.0, None)
+
+    def binned(self, edges: np.ndarray) -> np.ndarray:
+        """Chance per bin of :meth:`continuous`. Each grid point stands for ``[x - dx/2, x + dx/2)``;
+        the cumulative chance is interpolated at the bin edges, so bins that do not line up with the
+        grid get their exact share (no jitter from counting grid points per bin)."""
+        continuous = self.continuous()
+        if len(self.power_kw) < 2:
+            return np.histogram(self.power_kw, bins=edges, weights=continuous)[0]
+        half = 0.5 * (self.power_kw[1] - self.power_kw[0])
+        cumulative = np.concatenate([[0.0], np.cumsum(continuous)])
+        knots = np.concatenate([[self.power_kw[0] - half], self.power_kw + half])
+        return np.diff(np.interp(edges, knots, cumulative))
+
+
+def connection_distribution(gm: GmType, p_kw: float | None, step: TimeStep, dx: float) -> GridDistribution:
+    """Distribution of the power of one connection at ``step`` on a grid with spacing ``dx`` (kW)."""
+    index = _index(step)
+    offset = float(gm.trend_kw(p_kw)[index])
+    origin = int(round(offset / dx))  # grid index of the first point
+    chance = np.array([1.0])
+    off_chance = 1.0
+    for comp, f in zip(gm.components, on_probabilities(gm, step)):
+        load = ActiveLoad.of(comp, p_kw)
+        lo, hi = load_range(load)
+        k_lo, k_hi = min(math.floor(lo / dx), 0), max(math.ceil(hi / dx), 0)
+        k = np.arange(k_lo, k_hi + 1)
+        if load.deterministic:
+            pmf = np.where(k == int(round(load.mean() / dx)), 1.0, 0.0)
+        else:  # chance of [(k - 1/2) dx, (k + 1/2) dx) for every grid point k
+            pmf = np.diff(load.cdf(np.append(k - 0.5, k_hi + 0.5) * dx))
+            pmf[0] += float(load.cdf(np.array([(k_lo - 0.5) * dx]))[0])
+            pmf[-1] += 1.0 - float(load.cdf(np.array([(k_hi + 0.5) * dx]))[0])
+        component = f * pmf
+        component[-k_lo] += 1.0 - f  # off: 0 kW
+        chance = np.convolve(chance, component)
+        origin += k_lo
+        off_chance *= 1.0 - f
+    power = (origin + np.arange(len(chance))) * dx
+    return GridDistribution(power, chance, offset, off_chance)
 
 
 def plot_gm_distributions(
@@ -125,33 +150,36 @@ def plot_gm_distributions(
     keys = sorted(gms, key=lambda key: (key[0], key[1] or 0.0))
     if not keys:
         raise ValueError("No GMs to plot")
-    distributions = {key: connection_distribution(gms[key], key[1], step) for key in keys}
-    ranges = [power_range(parts) for parts in distributions.values()]
+    ranges = [connection_range(gms[key], key[1], step) for key in keys]
     low, high = min(r[0] for r in ranges), max(r[1] for r in ranges)
     if high - low < 1e-9:
         low, high = low - 0.5, high + 0.5
     edges = np.linspace(low, high, NUM_BINS + 1)
     centers = 0.5 * (edges[:-1] + edges[1:])
+    dx = (high - low) / (NUM_BINS * FINE_PER_BIN)
+    distributions = {key: connection_distribution(gms[key], key[1], step, dx) for key in keys}
 
     fig, ax = plt.subplots(figsize=(12, 6.5))
     colors = plt.get_cmap("tab10" if len(keys) <= 10 else "tab20")
-    binned = {key: binned_probability(distributions[key], edges) for key in keys}
-    peak = max((chance.max() for _e, chance, _a in binned.values()), default=0.0)
+    binned = {key: dist.binned(edges) for key, dist in distributions.items()}
+    peak = max((chance.max() for chance in binned.values()), default=0.0)
     top = peak * 1.1 if peak > 0 else 1.0
     artists: dict[str, list] = {}
     for i, key in enumerate(keys):
         number, p_kw = key
-        _edges, chance, atoms = binned[key]
+        chance = binned[key]
+        dist = distributions[key]
         color = colors(i % colors.N)
         p_text = f", P = {p_kw:g} kW" if p_kw is not None else ""
         p_on = " / ".join(f"{p:.1%}" for p in on_probabilities(gms[key], step)) or "-"
-        off_kw = [kw for kw in atoms if abs(kw) > 1e-9]
-        off_text = f", off at {off_kw[0]:.2f} kW" if off_kw else ""
+        off_text = f", off at {dist.off_kw:.2f} kW" if abs(dist.off_kw) > 1e-9 else ""
         label = f"{number}: {gms[key].name}{p_text}  (P(on) {p_on}{off_text})"
         (line,) = ax.plot(centers, chance, color=color, linewidth=1.6, label=label)
         artists[label] = [line, ax.fill_between(centers, chance, color=color, alpha=FILL_ALPHA, linewidth=0)]
-        for kw in atoms:
-            artists[label] += ax.plot([kw], [top], marker="v", markersize=9, color=color, clip_on=False, ls="none")
+        if dist.off_chance > 0:
+            artists[label] += ax.plot(
+                [dist.off_kw], [top], marker="v", markersize=9, color=color, clip_on=False, ls="none"
+            )
     ax.set_xlim(low, high)
     ax.set_ylim(0, top)
     ax.set_xlabel("Power per connection (kW)")

@@ -7,15 +7,23 @@ subnetworks, and so does a link or cable whose switch is open on one side (all o
 The GMs of all connections in a subnetwork are added up at every quarter hour of a workday and a
 weekend day in every month (2 x 12 x 96 time steps):
 
-- a GM component is *on* with probability ``f = clip(day_factor[t] * month_factor[m], 0, 1)`` and
-  then draws a load ``N(mu, sigma^2)``. Per connection this gives the mean ``f mu`` and the variance
-  ``f sigma^2 + f (1 - f) mu^2``. The (up to four) components of one GM are independent.
-- the trend of a GM, ``trend_day[t] * trend_month[m]``, is added as a deterministic load.
-- connections with the same GM type have that type's correlation (0: independent, 1: they all draw
-  the same value, e.g. solar panels under the same sky). Different GM types are independent.
-- the total is treated as a normal distribution. The simultaneous power is its ``--percentile``
-  (default 99 %), maximised over all time steps. The largest feed-in is the lowest value of the
-  opposite percentile (1 %).
+- as in the engine (``grid_gmm``), a GM component is *on* with probability
+  ``p(on) = clip(day_factor[t] * month_factor[m], 0, 1)`` and then draws its load from
+  ``N(mu, sigma^2)`` truncated to ``[0, P]``, using the engine's own load model
+  (``grid_gmm.model.GaussianComponent``). A GM without ``P`` is truncated to ``[0, inf)``. A component
+  with a negative average is generation (e.g. solar panels around their trend); the engine has no
+  generation model, so it is left untruncated. The (up to four) components of one GM are independent.
+- the trend of a GM, ``trend_day[t] * trend_month[m]``, is added as a fixed load.
+- connections with the same GM type have that type's correlation (0: independent, 1: all on together
+  with the same value, e.g. solar panels under the same sky). Different GM types are independent.
+- as in the engine's ``MonteCarloEngine``, the percentiles come from a Monte Carlo simulation: per
+  component the number of connections that are on is ``Binomial(count, p(on))`` and each of them
+  draws its load. The simultaneous power is the ``--percentile`` (default 99 %) of the simulated
+  total, maximised over the time steps. To keep this fast, only the ``--candidates`` time steps with
+  the highest load in a normal approximation are simulated. The largest feed-in is the lowest value
+  of the opposite percentile (1 %), found the same way.
+- ``--no-generation`` leaves out every GM with a negative load impact (a component with a negative
+  average, or a negative trend), i.e. solar panels.
 
 Units: ``P`` of a GM on a connection is given in MW in the ``.gnf`` file. ``Average``, ``Deviation``
 and the trend are in % of ``P``. For a GM without ``P`` (e.g. a standard household load) they are in
@@ -31,7 +39,8 @@ one row per GM.
 
 Usage:
     python subnetwork_power/simultaneous_power.py NETWORK.gnf [--gm-xlsx A.xlsx [B.xlsx ...]]
-        [--percentile 99] [--output STEM] [--no-gnf-gms] [--skip-missing]
+        [--percentile 99] [--runs 20000] [--seed 42] [--candidates 10] [--no-generation]
+        [--output STEM] [--no-gnf-gms] [--skip-missing]
         [--plot-time "2026-01-15 18:00" [--plot-file PNG] [--plot-show]]
 
 ``--plot-time`` also plots the power distribution of one connection for all GMs (type and P) in the
@@ -55,6 +64,15 @@ from statistics import NormalDist
 from typing import Optional, SupportsInt, Union
 
 import numpy as np
+from scipy.special import ndtr, ndtri
+from scipy.stats import truncnorm
+
+REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+if str(REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(REPO_SRC))
+
+from grid_gmm.model import GaussianComponent as EngineLoad  # noqa: E402
+from grid_gmm.simulation import DEFAULT_SEED  # noqa: E402
 
 INTERVALS_PER_DAY = 96
 MONTHS_PER_YEAR = 12
@@ -66,6 +84,10 @@ NUM_SETS = 4
 MW_TO_KW = 1000.0
 PERCENT = 100.0
 DEFAULT_PERCENTILE = 99.0
+#: Monte Carlo runs per simulated time step.
+DEFAULT_RUNS = 20_000
+#: Time steps per subnetwork that are simulated (those with the highest normal-approximation load).
+DEFAULT_CANDIDATES = 10
 #: Sections whose elements connect two nodes without joining them into one subnetwork.
 SEPARATING_SECTION_WORDS = ("TRANSFORMER",)
 
@@ -186,6 +208,75 @@ class GmTrend:
         return _day_month(np.stack([self.workday, self.weekend]), self.month)
 
 
+@dataclass(frozen=True)
+class ActiveLoad:
+    """Power (kW) of one GM component while it is on: ``N(mu, sigma^2)`` truncated to ``[lower, upper]``.
+
+    A load is truncated to ``[0, P]``, as the engine's ``GaussianComponent`` does; its mean comes from
+    that class. A GM without ``P`` has no known maximum and is truncated to ``[0, inf)``. A component
+    with a negative average is generation, which the engine does not model; it is not truncated.
+    """
+
+    mu: float
+    sigma: float
+    lower: float
+    upper: float
+
+    @classmethod
+    def of(cls, comp: GmComponent, p_kw: float | None) -> ActiveLoad:
+        scale = p_kw / PERCENT if p_kw is not None else 1.0
+        mu, sigma = comp.average * scale, abs(comp.deviation * scale)
+        if comp.average < 0:
+            return cls(mu, sigma, -np.inf, np.inf)
+        return cls(mu, sigma, 0.0, max(p_kw, 0.0) if p_kw is not None else np.inf)
+
+    def engine_load(self) -> EngineLoad | None:
+        """The engine's model of this load, if it can express it (``0 <= mu <= P``, ``P > 0``)."""
+        if self.lower == 0.0 and 0.0 < self.upper < np.inf and 0.0 <= self.mu <= self.upper:
+            return EngineLoad(p_max=self.upper, mu_ratio=self.mu / self.upper, sigma_ratio=self.sigma / self.upper)
+        return None
+
+    def _cdf_bounds(self) -> tuple[float, float]:
+        return float(ndtr((self.lower - self.mu) / self.sigma)), float(ndtr((self.upper - self.mu) / self.sigma))
+
+    @property
+    def deterministic(self) -> bool:
+        if self.sigma == 0.0 or self.upper <= self.lower:
+            return True
+        lo, hi = self._cdf_bounds()
+        return hi - lo < 1e-12
+
+    def mean(self) -> float:
+        if self.deterministic:
+            return float(np.clip(self.mu, self.lower, self.upper))
+        engine = self.engine_load()
+        if engine is not None:
+            return engine.mean
+        a, b = (self.lower - self.mu) / self.sigma, (self.upper - self.mu) / self.sigma
+        return float(truncnorm.mean(a, b, loc=self.mu, scale=self.sigma))
+
+    def variance(self) -> float:
+        if self.deterministic:
+            return 0.0
+        a, b = (self.lower - self.mu) / self.sigma, (self.upper - self.mu) / self.sigma
+        return float(truncnorm.var(a, b, loc=self.mu, scale=self.sigma))
+
+    def ppf(self, u: np.ndarray) -> np.ndarray:
+        """Inverse CDF. ``ppf(uniform)`` draws loads from the same distribution as the engine's sampler."""
+        u = np.asarray(u, dtype=float)
+        if self.deterministic:
+            return np.full(u.shape, self.mean())
+        lo, hi = self._cdf_bounds()
+        return np.clip(self.mu + self.sigma * ndtri(lo + u * (hi - lo)), self.lower, self.upper)
+
+    def cdf(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=float)
+        if self.deterministic:
+            return (x >= self.mean()).astype(float)
+        lo, hi = self._cdf_bounds()
+        return np.clip((ndtr((x - self.mu) / self.sigma) - lo) / (hi - lo), 0.0, 1.0)
+
+
 @dataclass(frozen=True, eq=False)
 class GmType:
     name: str
@@ -194,19 +285,28 @@ class GmType:
     trend: GmTrend | None = None
     source: str = ""
 
+    @property
+    def is_generation(self) -> bool:
+        """True if the GM can lower the load: a component with a negative average, or a negative trend."""
+        negative_trend = self.trend is not None and bool((self.trend.values() < 0).any())
+        return negative_trend or any(c.average < 0 for c in self.components)
+
+    def trend_kw(self, p_kw: float | None) -> np.ndarray:
+        """Fixed load (kW) of one connection at every time step, shape ``TIME_SHAPE``."""
+        if self.trend is None:
+            return np.zeros(TIME_SHAPE)
+        return self.trend.values() * (p_kw / PERCENT if p_kw is not None else 1.0)
+
     def connection_moments(self, p_kw: float | None) -> tuple[np.ndarray, np.ndarray]:
         """Mean and variance (kW, kW^2) of one connection at every time step, shape ``TIME_SHAPE``."""
-        scale = p_kw / PERCENT if p_kw is not None else 1.0
-        mean = np.zeros(TIME_SHAPE)
+        mean = self.trend_kw(p_kw).copy()
         var = np.zeros(TIME_SHAPE)
         for comp in self.components:
             f = comp.on_probability()
-            mu = comp.average * scale
-            sigma = comp.deviation * scale
-            mean += f * mu
-            var += f * sigma**2 + f * (1.0 - f) * mu**2
-        if self.trend is not None:
-            mean += self.trend.values() * scale
+            load = ActiveLoad.of(comp, p_kw)
+            m, v = load.mean(), load.variance()
+            mean += f * m
+            var += f * v + f * (1.0 - f) * m**2
         return mean, var
 
 
@@ -589,21 +689,25 @@ class PowerResult:
     mean_at_peak_kw: dict[GmKey, float]
 
 
-def simultaneous_power(
+def _by_number(gm_counts: Mapping[GmKey, int]) -> dict[int, list[tuple[float | None, int]]]:
+    grouped: dict[int, list[tuple[float | None, int]]] = defaultdict(list)
+    for (number, p_kw), count in gm_counts.items():
+        grouped[number].append((p_kw, count))
+    return grouped
+
+
+def normal_approximation(
     gm_counts: Mapping[GmKey, int], gm_types: Mapping[int, GmType], percentile: float = DEFAULT_PERCENTILE
-) -> PowerResult:
-    """Simultaneous power of a group of connections; ``gm_types`` maps every used type number to a GM."""
-    if not 50.0 < percentile < 100.0:
-        raise ValueError("percentile must be between 50 and 100")
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[GmKey, np.ndarray]]:
+    """Mean, upper and lower percentile of the total if it were normal, and the mean per GM (kW).
+
+    Used to pick the time steps that are simulated, and for the exact mean at the peak.
+    """
     z = NormalDist().inv_cdf(percentile / PERCENT)
     mean_total = np.zeros(TIME_SHAPE)
     var_total = np.zeros(TIME_SHAPE)
     group_means: dict[GmKey, np.ndarray] = {}
-
-    by_number: dict[int, list[tuple[float | None, int]]] = defaultdict(list)
-    for (number, p_kw), count in gm_counts.items():
-        by_number[number].append((p_kw, count))
-    for number, uses in by_number.items():
+    for number, uses in _by_number(gm_counts).items():
         gm = gm_types[number]
         sum_var = np.zeros(TIME_SHAPE)
         sum_sd = np.zeros(TIME_SHAPE)
@@ -615,17 +719,94 @@ def simultaneous_power(
             sum_sd += count * np.sqrt(var)
         # Var(sum) = sum_i v_i + rho * sum_{i != j} s_i s_j
         var_total += (1.0 - gm.correlation) * sum_var + gm.correlation * sum_sd**2
-
     spread = z * np.sqrt(var_total)
-    upper = mean_total + spread
-    lower = mean_total - spread
-    peak = np.unravel_index(np.argmax(upper), TIME_SHAPE)
-    feed_in = np.unravel_index(np.argmin(lower), TIME_SHAPE)
+    return mean_total, mean_total + spread, mean_total - spread, group_means
+
+
+def simulate_totals(
+    gm_counts: Mapping[GmKey, int],
+    gm_types: Mapping[int, GmType],
+    index: tuple[int, int, int],
+    runs: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Monte Carlo total power (kW) of the connections at one time step: ``runs`` values.
+
+    As in the engine's ``MonteCarloEngine.simulate_total_power``: per GM component the number of
+    connections that are on is ``Binomial(count, p(on))``, and each of them draws its load
+    independently. For a GM type with correlation ``rho > 0`` the connections share part of their
+    randomness (a Gaussian copula with correlation ``rho`` for on/off and for the load; with
+    ``rho = 1`` they are all on together and draw the same quantile of their load). Trends are fixed.
+    """
+    total = np.zeros(runs)
+    run_ids = np.arange(runs)
+    for number, uses in _by_number(gm_counts).items():
+        gm = gm_types[number]
+        rho = gm.correlation
+        for p_kw, count in uses:
+            total += count * float(gm.trend_kw(p_kw)[index])
+        for comp in gm.components:
+            f = float(comp.on_probability()[index])
+            if f <= 0.0:
+                continue
+            shared_on = rng.standard_normal(runs) if rho > 0 else None
+            shared_load = rng.standard_normal(runs) if rho > 0 else None
+            for p_kw, count in uses:
+                load = ActiveLoad.of(comp, p_kw)
+                if shared_on is None or shared_load is None:
+                    active = rng.binomial(count, f, size=runs)
+                    draws = load.ppf(rng.random(int(active.sum())))
+                    total += np.bincount(np.repeat(run_ids, active), weights=draws, minlength=runs)
+                elif rho >= 1.0:
+                    total += count * (ndtr(shared_on) < f) * load.ppf(ndtr(shared_load))
+                else:
+                    a, b = np.sqrt(rho), np.sqrt(1.0 - rho)
+                    z_on = a * shared_on[:, None] + b * rng.standard_normal((runs, count))
+                    z_load = a * shared_load[:, None] + b * rng.standard_normal((runs, count))
+                    total += np.where(ndtr(z_on) < f, load.ppf(ndtr(z_load)), 0.0).sum(axis=1)
+    return total
+
+
+def simultaneous_power(
+    gm_counts: Mapping[GmKey, int],
+    gm_types: Mapping[int, GmType],
+    percentile: float = DEFAULT_PERCENTILE,
+    runs: int = DEFAULT_RUNS,
+    seed: int | None = DEFAULT_SEED,
+    candidates: int = DEFAULT_CANDIDATES,
+) -> PowerResult:
+    """Simultaneous power of a group of connections; ``gm_types`` maps every used type number to a GM.
+
+    The ``candidates`` time steps with the highest (lowest) normal-approximation percentile are
+    simulated with ``runs`` Monte Carlo runs each; the highest simulated ``percentile`` is the peak and
+    the lowest ``100 - percentile`` is the largest feed-in.
+    """
+    if not 50.0 < percentile < 100.0:
+        raise ValueError("percentile must be between 50 and 100")
+    if runs < 1 or candidates < 1:
+        raise ValueError("runs and candidates must be at least 1")
+    mean_total, upper, lower, group_means = normal_approximation(gm_counts, gm_types, percentile)
+    rng = np.random.default_rng(seed)
+
+    def extreme(score: np.ndarray, pct: float, highest: bool) -> tuple[float, tuple[int, int, int]]:
+        order = np.argsort(score, axis=None, kind="stable")
+        picks = order[::-1][:candidates] if highest else order[:candidates]
+        best: tuple[float, tuple[int, int, int]] | None = None
+        for flat in picks:
+            index = tuple(int(i) for i in np.unravel_index(flat, TIME_SHAPE))
+            value = float(np.percentile(simulate_totals(gm_counts, gm_types, index, runs, rng), pct))  # type: ignore[arg-type]
+            if best is None or (value > best[0] if highest else value < best[0]):
+                best = (value, index)  # type: ignore[assignment]
+        assert best is not None
+        return best
+
+    peak_kw, peak = extreme(upper, percentile, highest=True)
+    feed_in_kw, feed_in = extreme(lower, 100.0 - percentile, highest=False)
     return PowerResult(
-        peak_kw=float(upper[peak]),
+        peak_kw=peak_kw,
         peak_time=TimeStep.from_index(peak),
         peak_mean_kw=float(mean_total[peak]),
-        feed_in_kw=float(lower[feed_in]),
+        feed_in_kw=feed_in_kw,
         feed_in_time=TimeStep.from_index(feed_in),
         mean_at_peak_kw={key: float(values[peak]) for key, values in group_means.items()},
     )
@@ -662,6 +843,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="xlsx files with GM definitions (one row per GM, matched by name). May be given more than once.",
     )
     parser.add_argument("--percentile", type=float, default=DEFAULT_PERCENTILE, help="Percentile of the load (%%).")
+    parser.add_argument("--runs", type=int, default=DEFAULT_RUNS, help="Monte Carlo runs per simulated time step.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed.")
+    parser.add_argument(
+        "--candidates",
+        type=int,
+        default=DEFAULT_CANDIDATES,
+        help="Time steps per subnetwork that are simulated (highest load in a normal approximation).",
+    )
+    parser.add_argument(
+        "--no-generation",
+        action="store_true",
+        help="Leave out GMs with a negative load impact (negative average or negative trend), e.g. solar panels.",
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -717,6 +911,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(message + "\nThese GMs are left out (--skip-missing).", file=sys.stderr)
 
+    if args.no_generation:
+        generation = {number: gm for number, gm in gm_types.items() if gm.is_generation}
+        if generation:
+            print("Left out, negative load impact (--no-generation):")
+            for number, gm in generation.items():
+                print(f"  {number:>3}  {gm.name}")
+        gm_types = {number: gm for number, gm in gm_types.items() if number not in generation}
+
     print("GM definitions used:")
     for number, gm in gm_types.items():
         print(f"  {number:>3}  {gm.name}  ({gm.source})")
@@ -725,7 +927,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     gm_rows = []
     for sub in subnetworks:
         counts = {key: n for key, n in sub.gm_counts.items() if key[0] in gm_types}
-        result = simultaneous_power(counts, gm_types, args.percentile)
+        result = simultaneous_power(counts, gm_types, args.percentile, args.runs, args.seed, args.candidates)
         per_connection = result.peak_kw / sub.connections if sub.connections else None
         summary_rows.append(
             [
