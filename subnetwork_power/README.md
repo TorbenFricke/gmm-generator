@@ -27,6 +27,7 @@ python subnetwork_power/simultaneous_power.py subnetwork_power/examples/example_
 | `--skip-missing` | Leaves out GMs that have no definition. Without it, the script stops and lists them. |
 | `--plot-time "YYYY-MM-DD HH:MM"` | Also plots all GMs (type and P) of the network overlaid for one connection at this time stamp. |
 | `--plot-file PNG` | Plot file. Default: `STEM_gms_<time stamp>.png`. |
+| `--plot-show` | Also opens the plot in an interactive window: zoom and pan with the toolbar, click a legend entry to hide or show a GM. The script finishes when you close the window. |
 
 ## Outputs
 
@@ -38,16 +39,22 @@ python subnetwork_power/simultaneous_power.py subnetwork_power/examples/example_
   at the peak time, and where the definition came from.
 - **Plot**: all GMs (type and P) of the network overlaid in one plot for one connection, at the
   given time stamp. Power is on the x axis and the chance per power bin on the y axis. All GMs share
-  the same bins, so the lines can be compared directly. The chance that a GM is completely off
-  (0 kW, or the trend value) is listed in the legend and marked with a triangle on top of the plot.
-  The y axis is scaled to the lines, so these large chances do not flatten them.
+  the same bins, so the lines can be compared directly. Each line includes P(on) at that moment: the
+  area under it is the chance that the GM is on, and P(on) of each component is in the legend. The
+  chance that a GM is completely off (0 kW, or the trend value) is marked with a triangle on top of
+  the plot. The y axis is scaled to the lines, so these large off-chances do not flatten them.
 
 ## Subnetworks
 
 Nodes connected by closed links or cables form one subnetwork. Transformers separate subnetworks,
-and so does a branch that is open on one side (L1, L2 and L3 all off). Subnetworks are numbered
-S1, S2, … by sheet and then by the position of their source, top to bottom and left to right. An
-island with connections but no source is reported with `sources = 0`.
+and so does a branch that is open on one side (L1, L2 and L3 all off). Subnetworks are sorted by
+sheet and then by the position of their source, top to bottom and left to right. An island with
+connections but no source is reported with `sources = 0`.
+
+Each subnetwork is named after the `Name:'…'` of its source. If the source has no name, it uses the
+name of the node the source is on, and otherwise the name of any named node in the subnetwork.
+Several names are joined with " / ". A subnetwork without any name is called S1, S2, … after its
+place in the order, and a name used twice gets " (2)".
 
 ## GM definitions
 

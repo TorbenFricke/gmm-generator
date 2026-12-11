@@ -101,12 +101,25 @@ def test_xlsx_definitions_replace_gnf_definitions() -> None:
 def test_subnetworks_respect_open_switches_and_transformers() -> None:
     subs = sp.find_subnetworks(sp.read_gnf(GNF))
     assert [(s.label, s.sources, s.connections, s.nodes) for s in subs] == [
-        ("S1", 1, 10, 3),
-        ("S2", 1, 5, 2),
-        ("S3", 0, 3, 1),
+        ("Example station A", 1, 10, 3),
+        ("Example node B", 1, 5, 2),
+        ("Example island node", 0, 3, 1),
     ]
     assert subs[0].gm_counts == {(1, None): 10, (3, 5.0): 10, (2, 7.4): 3}
     assert subs[1].gm_counts == {(1, None): 5, (4, 2.2): 5}
+
+
+def test_subnetworks_without_names_are_numbered_and_duplicates_get_a_suffix(tmp_path: Path) -> None:
+    text = GNF.read_text(encoding="utf-8")
+    for name in (*make_examples.SOURCE_NAMES.values(), *make_examples.NODE_NAMES.values()):
+        text = text.replace(f"Name:'{name}' ", "")
+    unnamed = tmp_path / "unnamed.gnf"
+    unnamed.write_text(text, encoding="utf-8")
+    assert [s.label for s in sp.find_subnetworks(sp.read_gnf(unnamed))] == ["S1", "S2", "S3"]
+
+    same = tmp_path / "same.gnf"
+    same.write_text(GNF.read_text(encoding="utf-8").replace("Example island node", "Example node B"), encoding="utf-8")
+    assert [s.label for s in sp.find_subnetworks(sp.read_gnf(same))][1:] == ["Example node B", "Example node B (2)"]
 
 
 # --- calculation -------------------------------------------------------------------------------
@@ -164,6 +177,10 @@ def test_connection_distribution_sums_to_one_and_has_the_right_mean() -> None:
     edges, chance, atoms = plot_gms.binned_probability(parts)
     assert chance.sum() + sum(atoms.values()) == pytest.approx(1.0, abs=1e-3)
     assert list(atoms) == [0.0]
+    # the area under the line is the chance that at least one component is on
+    p_on = plot_gms.on_probabilities(household, step)
+    assert atoms[0.0] == pytest.approx(np.prod([1 - p for p in p_on]))
+    assert p_on[0] == pytest.approx(household.components[0].on_probability()[0, 0, 76])
 
 
 # --- command line ------------------------------------------------------------------------------
@@ -175,7 +192,7 @@ def test_cli_writes_csvs_and_plot(tmp_path: Path) -> None:
     assert sp.main(args) == 0
     with open(tmp_path / "result.csv", newline="") as fh:
         rows = list(csv.DictReader(fh))
-    assert [r["subnetwork"] for r in rows] == ["S1", "S2", "S3"]
+    assert [r["subnetwork"] for r in rows] == ["Example station A", "Example node B", "Example island node"]
     assert all(float(r["p99_kw"]) > 0 for r in rows)
     assert float(rows[0]["p1_kw"]) < 0  # solar feed-in
     assert (tmp_path / "result_by_gm.csv").exists()
@@ -186,3 +203,32 @@ def test_cli_stops_on_missing_gms_unless_skipped(tmp_path: Path) -> None:
     assert sp.main([str(GNF), "--output", str(tmp_path / "a")]) == 1
     assert sp.main([str(GNF), "--output", str(tmp_path / "b"), "--skip-missing"]) == 0
     assert sp.main([str(GNF), "--gm-xlsx", *map(str, XLSX), "--no-gnf-gms", "--output", str(tmp_path / "c")]) == 1
+
+
+def test_interactive_plot_toggles_gms_from_the_legend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from types import SimpleNamespace
+
+    import matplotlib.pyplot as plt
+
+    toggled = []
+
+    def fake_show() -> None:
+        fig = plt.gcf()
+        legend = fig.axes[0].get_legend()
+        handle = legend.get_lines()[0]
+        line = fig.axes[0].get_lines()[0]
+        fig.canvas.callbacks.process("pick_event", SimpleNamespace(artist=handle))
+        toggled.append(line.get_visible())
+        fig.canvas.callbacks.process("pick_event", SimpleNamespace(artist=legend.get_texts()[0]))
+        toggled.append(line.get_visible())
+
+    monkeypatch.setattr(plt, "show", fake_show)
+    (household,) = sp.gm_types_from_xlsx(XLSX[0])
+    path = plot_gms.plot_gm_distributions(
+        {(1, None): household}, sp.TimeStep("workday", 1, 76), tmp_path / "p.png", show=True
+    )
+    assert path.exists()
+    assert toggled == [False, True]

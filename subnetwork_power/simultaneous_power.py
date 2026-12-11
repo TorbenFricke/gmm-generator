@@ -32,7 +32,7 @@ one row per GM.
 Usage:
     python subnetwork_power/simultaneous_power.py NETWORK.gnf [--gm-xlsx A.xlsx [B.xlsx ...]]
         [--percentile 99] [--output STEM] [--no-gnf-gms] [--skip-missing]
-        [--plot-time "2026-01-15 18:00" [--plot-file PNG]]
+        [--plot-time "2026-01-15 18:00" [--plot-file PNG] [--plot-show]]
 
 ``--plot-time`` also plots the power distribution of one connection for all GMs (type and P) in the
 network at that time stamp, overlaid in one plot: chance per power bin on the y axis, power on the x axis.
@@ -451,15 +451,23 @@ class Subnetwork:
 
 
 def find_subnetworks(sections: Mapping[str, list[GnfObject]]) -> list[Subnetwork]:
-    """Subnetworks with at least one source or one GM, labelled S1, S2, ... by sheet and position."""
+    """Subnetworks with at least one source or one GM, sorted by sheet and position.
+
+    A subnetwork is labelled with the ``Name`` of its sources, else the ``Name`` of the nodes its
+    sources are on, else the ``Name`` of any node in it (several names joined with " / "). Without
+    any name it is labelled S1, S2, ... by its place in the order. Duplicate labels get " (2)", ...
+    """
     uf = _UnionFind()
     positions: dict[str, tuple[str, float | None, float | None]] = {}
+    node_names: dict[str, str] = {}
     for obj in sections.get("NODE", []):
         guid = obj.general.get("GUID")
         if guid:
             uf.find(guid)
             pres = obj.first("Presentation") or {}
             positions[guid] = (pres.get("Sheet", ""), to_float(pres.get("X")), to_float(pres.get("Y")))
+            if obj.general.get("Name", "").strip():
+                node_names[guid] = obj.general["Name"].strip()
 
     for name, objects in sections.items():
         if any(word in name.upper() for word in SEPARATING_SECTION_WORDS):
@@ -472,12 +480,18 @@ def find_subnetworks(sections: Mapping[str, list[GnfObject]]) -> list[Subnetwork
 
     sources: Counter = Counter()
     source_positions: dict[str, tuple[str, float | None, float | None]] = {}
+    source_names: dict[str, list[str]] = defaultdict(list)
+    source_node_names: dict[str, list[str]] = defaultdict(list)
     for obj in sections.get("SOURCE", []):
         node = obj.general.get("Node")
         if not node:
             continue
         root = uf.find(node)
         sources[root] += 1
+        if obj.general.get("Name", "").strip():
+            source_names[root].append(obj.general["Name"].strip())
+        if node in node_names:
+            source_node_names[root].append(node_names[node])
         pres = obj.first("Presentation") or {}
         source_positions.setdefault(root, (pres.get("Sheet", ""), to_float(pres.get("X")), to_float(pres.get("Y"))))
 
@@ -512,12 +526,26 @@ def find_subnetworks(sections: Mapping[str, list[GnfObject]]) -> list[Subnetwork
         sheet, x, y = position(root)
         return (sheet_names.get(sheet, sheet), y if y is not None else np.inf, x if x is not None else np.inf, root)
 
+    other_node_names: dict[str, list[str]] = defaultdict(list)
+    for guid, name in node_names.items():
+        other_node_names[uf.find(guid)].append(name)
+
+    def label(root: str, index: int) -> str:
+        for names in (source_names[root], source_node_names[root], other_node_names[root]):
+            unique = list(dict.fromkeys(names))
+            if unique:
+                return " / ".join(unique)
+        return f"S{index}"
+
     subnetworks = []
+    used: Counter = Counter()
     for i, root in enumerate(sorted(roots, key=sort_key), start=1):
         sheet, x, y = position(root)
+        name = label(root, i)
+        used[name] += 1
         subnetworks.append(
             Subnetwork(
-                label=f"S{i}",
+                label=name if used[name] == 1 else f"{name} ({used[name]})",
                 sheet=sheet_names.get(sheet, sheet),
                 x=x,
                 y=y,
@@ -657,6 +685,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--plot-file", type=Path, default=None, help="Plot file (default: <STEM>_gms_<time stamp>.png)."
     )
+    parser.add_argument(
+        "--plot-show",
+        action="store_true",
+        help="Also open the plot in an interactive window (zoom, pan, click legend entries to hide GMs).",
+    )
     return parser.parse_args(argv)
 
 
@@ -725,12 +758,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     print(f"\nSimultaneous power, P{args.percentile:g} (kW); lowest P{100 - args.percentile:g} as feed-in:")
-    print(f"{'':6}{'sources':>8}{'conn.':>7}{'peak kW':>10}{'kW/conn.':>10}  {'peak at':<22}{'feed-in kW':>11}")
+    width = max([len(str(row[0])) for row in summary_rows] + [4]) + 2
+    print(f"{'':{width}}{'sources':>8}{'conn.':>7}{'peak kW':>10}{'kW/conn.':>10}  {'peak at':<22}{'feed-in kW':>11}")
     for row in summary_rows:
         label, _sheet, _x, _y, _nodes, n_sources, n_conn, peak, per_conn, _mean, month, day, clock = row[:13]
         feed_in = row[13]
         when = f"month {month:>2}, {day} {clock}"
-        print(f"{label:<6}{n_sources:>8}{n_conn:>7}{peak:>10}{per_conn:>10}  {when:<22}{feed_in:>11}")
+        print(f"{label:<{width}}{n_sources:>8}{n_conn:>7}{peak:>10}{per_conn:>10}  {when:<22}{feed_in:>11}")
     print(f"\nWrote {summary_path}\nWrote {by_gm_path}")
 
     if args.plot_time is not None:
@@ -741,8 +775,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         plot_path = args.plot_file or stem.with_name(f"{stem.name}_gms_{args.plot_time:%Y%m%d_%H%M}.png")
         when = f"month {step.month}, {step.day_type} {step.clock}"
         title = f"GMs per connection at {args.plot_time:%Y-%m-%d %H:%M} ({when})"
-        plot_gm_distributions({key: gm_types[key[0]] for key in keys}, step, plot_path, title)
-        print(f"Wrote {plot_path}")
+        print(f"Wrote {plot_path}" + ("; close the plot window to finish" if args.plot_show else ""), flush=True)
+        plot_gm_distributions({key: gm_types[key[0]] for key in keys}, step, plot_path, title, show=args.plot_show)
     return 0
 
 
