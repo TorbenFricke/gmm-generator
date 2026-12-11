@@ -6,7 +6,8 @@ the connection's power is therefore a mixture over all on/off combinations of it
 combination "all off" is a point mass at the trend value (0 kW without a trend), the others are normal
 distributions. All GMs (type and P) used in the network are overlaid in one plot of one connection:
 power on the x axis, the chance per power bin on the y axis, with the same bins for every GM. The
-point mass is listed in the legend and marked with a triangle on top of the plot.
+area under each line is the chance that the GM is on at that moment (P(on) per component is in the
+legend); the chance that it is completely off is marked with a triangle on top of the plot.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from scipy.stats import norm
@@ -43,12 +45,20 @@ class MixturePart:
     sd_kw: float
 
 
+def _index(step: TimeStep) -> tuple[int, int, int]:
+    return (DAY_TYPES.index(step.day_type), step.month - 1, step.interval)
+
+
+def on_probabilities(gm: GmType, step: TimeStep) -> list[float]:
+    """P(on) of every component of ``gm`` at ``step``: clip(day factor x month factor, 0, 1)."""
+    return [float(c.on_probability()[_index(step)]) for c in gm.components]
+
+
 def connection_distribution(gm: GmType, p_kw: float | None, step: TimeStep) -> list[MixturePart]:
     """Power distribution of one connection at ``step`` as a mixture of normals (sd 0 = point mass)."""
     scale = p_kw / PERCENT if p_kw is not None else 1.0
-    index = (DAY_TYPES.index(step.day_type), step.month - 1, step.interval)
-    offset = float(gm.trend.values()[index]) * scale if gm.trend is not None else 0.0
-    probabilities = [float(c.on_probability()[index]) for c in gm.components]
+    offset = float(gm.trend.values()[_index(step)]) * scale if gm.trend is not None else 0.0
+    probabilities = on_probabilities(gm, step)
 
     parts = []
     for states in itertools.product((False, True), repeat=len(gm.components)):
@@ -92,17 +102,24 @@ def binned_probability(
     return edges, chance, atoms
 
 
-def plot_gm_distributions(gms: Mapping[GmKey, GmType], step: TimeStep, path: str | Path, title: str = "") -> Path:
+def plot_gm_distributions(
+    gms: Mapping[GmKey, GmType], step: TimeStep, path: str | Path, title: str = "", show: bool = False
+) -> Path:
     """All GMs (type number, P) of one connection overlaid in one plot at ``step``. Returns the file path.
 
+    With ``show`` the plot is also opened in an interactive window (zoom and pan with the toolbar;
+    click a legend entry to hide or show that GM). The call returns when the window is closed.
+
     Every GM is a line with the chance per power bin; all GMs share the same bins, so the lines can be
-    compared directly. The chance that a GM is completely off (a point mass) is given in the legend and
-    marked with a triangle on top of the plot; the y axis is scaled to the lines, so these large
-    chances do not flatten them.
+    compared directly. Each line includes P(on) at ``step``: the area under it is the chance that the
+    GM is on. P(on) of every component is given in the legend. The rest, the chance that the GM is
+    completely off (a point mass at 0 kW or at the trend value), is marked with a triangle on top of
+    the plot; the y axis is scaled to the lines, so these large chances do not flatten them.
     """
     import matplotlib
 
-    matplotlib.use("Agg")
+    if not show:
+        matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     keys = sorted(gms, key=lambda key: (key[0], key[1] or 0.0))
@@ -121,27 +138,64 @@ def plot_gm_distributions(gms: Mapping[GmKey, GmType], step: TimeStep, path: str
     binned = {key: binned_probability(distributions[key], edges) for key in keys}
     peak = max((chance.max() for _e, chance, _a in binned.values()), default=0.0)
     top = peak * 1.1 if peak > 0 else 1.0
+    artists: dict[str, list] = {}
     for i, key in enumerate(keys):
         number, p_kw = key
         _edges, chance, atoms = binned[key]
         color = colors(i % colors.N)
         p_text = f", P = {p_kw:g} kW" if p_kw is not None else ""
-        off_text = "; ".join(f"{w:.1%} at {kw:.2f} kW" for kw, w in sorted(atoms.items()))
-        label = f"{number}: {gms[key].name}{p_text}" + (f"  (point mass {off_text})" if off_text else "")
-        ax.plot(centers, chance, color=color, linewidth=1.6, label=label)
-        ax.fill_between(centers, chance, color=color, alpha=FILL_ALPHA, linewidth=0)
+        p_on = " / ".join(f"{p:.1%}" for p in on_probabilities(gms[key], step)) or "-"
+        off_kw = [kw for kw in atoms if abs(kw) > 1e-9]
+        off_text = f", off at {off_kw[0]:.2f} kW" if off_kw else ""
+        label = f"{number}: {gms[key].name}{p_text}  (P(on) {p_on}{off_text})"
+        (line,) = ax.plot(centers, chance, color=color, linewidth=1.6, label=label)
+        artists[label] = [line, ax.fill_between(centers, chance, color=color, alpha=FILL_ALPHA, linewidth=0)]
         for kw in atoms:
-            ax.plot([kw], [top], marker="v", markersize=9, color=color, clip_on=False, linestyle="none")
+            artists[label] += ax.plot([kw], [top], marker="v", markersize=9, color=color, clip_on=False, ls="none")
     ax.set_xlim(low, high)
     ax.set_ylim(0, top)
     ax.set_xlabel("Power per connection (kW)")
     ax.set_ylabel(f"Chance per {edges[1] - edges[0]:.3g} kW bin")
     ax.grid(alpha=0.3)
-    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
+    legend = ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
+    ax.annotate(
+        "Area under each line = P(on) at this moment (for several components: chance that any is on).\n"
+        "▼ = power while completely off (0 kW, or the trend value); its chance is 1 − that area.",
+        (0.0, -0.13),
+        xycoords="axes fraction",
+        va="top",
+        fontsize=8,
+        color="#555555",
+    )
     ax.set_title(title or f"GMs per connection at month {step.month}, {step.day_type} {step.clock}")
     fig.tight_layout()
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=130, bbox_inches="tight")
+    if show:
+        _make_legend_clickable(fig, legend, artists)
+        plt.show()
     plt.close(fig)
     return out
+
+
+def _make_legend_clickable(fig: Any, legend: Any, artists: Mapping[str, list]) -> None:
+    """Clicking a legend entry (line or text) hides or shows the line, fill and marker of that GM."""
+    by_handle = {}
+    for handle, text in zip(legend.get_lines(), legend.get_texts()):
+        for item in (handle, text):
+            item.set_picker(5)
+            by_handle[item] = (handle, text, artists[text.get_text()])
+
+    def on_pick(event: Any) -> None:
+        if event.artist not in by_handle:
+            return
+        handle, text, items = by_handle[event.artist]
+        visible = not items[0].get_visible()
+        for item in items:
+            item.set_visible(visible)
+        handle.set_alpha(1.0 if visible else 0.2)
+        text.set_alpha(1.0 if visible else 0.4)
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect("pick_event", on_pick)

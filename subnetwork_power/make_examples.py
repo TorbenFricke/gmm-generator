@@ -6,6 +6,8 @@
   * feeder B: source, 2 nodes, 5 homes with a household GM and a heat pump; the link to a third
     node is open, so that node with 3 homes (household only) is a separate island without a source,
   * a transformer between both sources, which does not join them into one subnetwork.
+  Names: the source of feeder A has a name, the source of feeder B has none but its node has one,
+  and the island is named after its (only) node, so all three ways of naming a subnetwork are used.
   The ``[GM TYPE]`` section names all four GM types, but only defines the heat pump; the other three
   must come from the xlsx files.
 - ``example_gms_household.xlsx``: the household GM.
@@ -81,6 +83,9 @@ EXAMPLE_GMS: dict[str, dict] = {
 
 #: GM type numbers in the example network.
 GM_NUMBERS = {"Example household": 1, "Example EV charger": 2, "Example solar panels": 3, "Example heat pump": 4}
+#: Names of sources and nodes in the example network, by node label.
+SOURCE_NAMES = {"A0": "Example station A"}
+NODE_NAMES = {"B0": "Example node B", "B2": "Example island node"}
 #: GM types defined in the example network's [GM TYPE] section (the others only have a name there).
 GNF_DEFINED = ("Example heat pump",)
 
@@ -237,7 +242,8 @@ def example_gnf_text() -> str:
              ("B0", 100, 300), ("B1", 220, 300), ("B2", 340, 300)]  # fmt: skip
     lines.append("[NODE]")
     for label, x, y in nodes:
-        lines.append(f"#General GUID:'{_guid(label)}' Unom:0,4 ")
+        name = f"Name:'{NODE_NAMES[label]}' " if label in NODE_NAMES else ""
+        lines.append(f"#General GUID:'{_guid(label)}' {name}Unom:0,4 ")
         lines.append(f"#Presentation Sheet:'{sheet}' X:{x} Y:{y} Symbol:1 ")
     lines += ["[]", ""]
 
@@ -251,7 +257,8 @@ def example_gnf_text() -> str:
     lines.append(f"#General GUID:'{_guid('T1')}' Node1:'{_guid('A0')}' Node2:'{_guid('B0')}' {SWITCHES_CLOSED} ")
     lines += ["[]", "", "[SOURCE]"]
     for label, y in (("A0", 100), ("B0", 300)):
-        lines.append(f"#General Node:'{_guid(label)}' GUID:'{_guid('source' + label)}' Uref:0,4 ")
+        name = f"Name:'{SOURCE_NAMES[label]}' " if label in SOURCE_NAMES else ""
+        lines.append(f"#General Node:'{_guid(label)}' GUID:'{_guid('source' + label)}' {name}Uref:0,4 ")
         lines.append(f"#Presentation Sheet:'{sheet}' X:80 Y:{y} ")
     lines += ["[]", "", "[HOME]"]
 
