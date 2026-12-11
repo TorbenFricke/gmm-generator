@@ -22,6 +22,10 @@ python subnetwork_power/simultaneous_power.py subnetwork_power/examples/example_
 | --- | --- |
 | `--gm-xlsx A.xlsx [B.xlsx ...]` | xlsx files with GM definitions. Can be given more than once. |
 | `--percentile P` | Percentile of the total load, default 99. The feed-in uses `100 - P`. |
+| `--no-generation` | Leaves out every GM with a negative load impact (a component with a negative average, or a negative trend), such as solar panels. They are listed in the console. |
+| `--runs N` | Monte Carlo runs per simulated time step, default 20000. |
+| `--seed S` | Random seed, default 42 (the engine's default). |
+| `--candidates K` | Time steps per subnetwork that are simulated, default 10 (see [Model](#model)). |
 | `--output STEM` | Writes `STEM.csv` and `STEM_by_gm.csv`. Default: `subnetwork_power/output/<gnf name>` (git-ignored). |
 | `--no-gnf-gms` | Ignores the GM definitions in the `.gnf` file, so every GM must come from the xlsx files. |
 | `--skip-missing` | Leaves out GMs that have no definition. Without it, the script stops and lists them. |
@@ -73,20 +77,35 @@ factor cells count as 0. Other columns (`Cos`, `Indicator`, …) are ignored.
 
 ## Model
 
-For one connection with a GM at time step (day type d, month m, quarter hour t):
+The script uses the same model as the rest of the engine (`grid_gmm`). For one connection with a GM
+at time step (day type d, month m, quarter hour t):
 
-- component k is on with probability `f = clip(day_k[d,t] · month_k[m], 0, 1)` and then draws
-  `N(μ_k, σ_k²)`. The mean is `f μ` and the variance is `f σ² + f (1 − f) μ²`. The components are
-  independent.
+- component k is on with probability `p(on) = clip(day_k[d,t] · month_k[m], 0, 1)`, and then draws
+  its load from `N(μ_k, σ_k²)` truncated to `[0, P]`. This is the engine's load model
+  (`grid_gmm.model.GaussianComponent`), so a load is never negative and never above `P`.
+  - A GM without `P` has no known maximum and is truncated to `[0, ∞)`.
+  - A component with a negative average is generation (solar panels, around their trend). The
+    engine has no generation model, so it is not truncated. Use `--no-generation` to leave such
+    GMs out.
+- the components of one GM are independent.
 - the trend `trend_day[d,t] · trend_month[m]` is added as a fixed load.
 - **Units:** `P` on a connection is in MW in the `.gnf` file. `Average`, `Deviation` and the trend are
   in % of `P`. A GM without `P` (such as a standard household load) has them in kW.
 
-Connections with the same GM type have that type's correlation ρ:
-`Var = (1 − ρ) Σ vᵢ + ρ (Σ √vᵢ)²`. With ρ = 0 the connections are independent; with ρ = 1 they all
-draw the same value, as with solar panels under one sky. Different GM types are independent. The total is
-treated as normal. The simultaneous power is `max over all 2 × 12 × 96 time steps of (mean + z_P · σ)`,
-and the feed-in is `min of (mean − z_P · σ)`.
+The total of a subnetwork is simulated with Monte Carlo, as in the engine's `MonteCarloEngine`: per
+component, the number of connections that are on is `Binomial(count, p(on))`, and each of them draws
+its load. The simultaneous power is the `P`th percentile of the simulated totals, and the feed-in is
+the `(100 − P)`th percentile.
+
+Connections with the same GM type have that type's correlation ρ. With ρ = 0 they are independent,
+as in the engine. With ρ = 1 they are all on together and draw the same quantile of their load, as
+with solar panels under one sky. In between, a Gaussian copula with correlation ρ is used. Different
+GM types are independent.
+
+Simulating all 2 × 12 × 96 time steps would be slow. The script first ranks the time steps with a
+normal approximation (truncated means and variances, total treated as normal) and simulates only
+the `--candidates` highest ones (the lowest ones for the feed-in). The peak is the highest simulated
+percentile. On the networks tested, 40 candidates gave the same peaks and peak times as 10.
 
 ## Files
 

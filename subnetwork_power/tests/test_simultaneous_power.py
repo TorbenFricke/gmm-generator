@@ -125,24 +125,69 @@ def test_subnetworks_without_names_are_numbered_and_duplicates_get_a_suffix(tmp_
 # --- calculation -------------------------------------------------------------------------------
 
 
-def test_single_connection_is_mean_plus_z_sigma() -> None:
-    # 50 % of P = 10 kW -> mu = 5 kW, sigma = 1 kW, always on
-    result = sp.simultaneous_power({(1, 10.0): 1}, {1: flat_gm(50.0, 10.0)})
-    assert result.peak_kw == pytest.approx(5.0 + Z99 * 1.0)
-    assert result.feed_in_kw == pytest.approx(5.0 - Z99 * 1.0)
+def test_active_load_is_the_engines_truncated_model() -> None:
+    from grid_gmm.model import GaussianComponent
+
+    comp = sp.GmComponent(47.35, 100.0, np.ones(96), np.ones(96), np.ones(12))
+    load = sp.ActiveLoad.of(comp, 3.0)
+    engine = GaussianComponent(p_max=3.0, mu_ratio=0.4735, sigma_ratio=1.0)
+    assert (load.lower, load.upper) == (0.0, 3.0)
+    assert load.mean() == pytest.approx(engine.mean)
+    ours = load.ppf(np.random.default_rng(1).random(200_000))
+    theirs = engine.sample_active_power(200_000, rng=np.random.default_rng(2))
+    assert ours.min() >= 0.0 and ours.max() <= 3.0
+    np.testing.assert_allclose(np.percentile(ours, [5, 50, 95]), np.percentile(theirs, [5, 50, 95]), atol=0.02)
+    assert ours.var() == pytest.approx(load.variance(), rel=0.01)
 
 
-@pytest.mark.parametrize(("correlation", "expected_sd"), [(0.0, 2.0), (1.0, 4.0), (0.5, np.sqrt(4 + 0.5 * 12))])
-def test_correlation_between_connections(correlation: float, expected_sd: float) -> None:
-    result = sp.simultaneous_power({(1, 10.0): 4}, {1: flat_gm(50.0, 10.0, correlation=correlation)})
-    assert result.peak_kw == pytest.approx(20.0 + Z99 * expected_sd)
+def test_active_load_bounds_without_p_and_for_generation() -> None:
+    household = sp.ActiveLoad.of(sp.GmComponent(2.0, 1.5, np.ones(96), np.ones(96), np.ones(12)), None)
+    solar = sp.ActiveLoad.of(sp.GmComponent(-8.0, 15.0, np.ones(96), np.ones(96), np.ones(12)), 5.0)
+    assert (household.lower, household.upper) == (0.0, np.inf)
+    assert household.mean() > 2.0  # the negative tail is cut off
+    assert (solar.lower, solar.upper) == (-np.inf, np.inf)
+    assert solar.mean() == pytest.approx(-0.4)
 
 
-def test_on_off_variance_and_gm_without_p_in_kw() -> None:
-    # no P: average in kW; on half of the time, no spread -> variance f (1 - f) mu^2
-    result = sp.simultaneous_power({(1, None): 1}, {1: flat_gm(2.0, 0.0, f=0.5)})
+def test_monte_carlo_matches_the_engine() -> None:
+    from grid_gmm.factors import FactorProfiles
+    from grid_gmm.model import GaussianComponent
+    from grid_gmm.simulation import MonteCarloEngine
+
+    p_on = 0.3
+    gm = flat_gm(90.0, 40.0, f=p_on)
+    ours = sp.simulate_totals({(1, 11.0): 10}, {1: gm}, (0, 0, 0), 200_000, np.random.default_rng(3))
+    engine = MonteCarloEngine(
+        GaussianComponent(11.0, 0.9, 0.4), FactorProfiles(np.ones(12), np.ones(96), np.ones(96)), 4
+    )
+    theirs = engine.simulate_total_power(10, p_on, 200_000)
+    np.testing.assert_allclose(np.percentile(ours, [50, 95, 99]), np.percentile(theirs, [50, 95, 99]), rtol=0.015)
+    assert ours.mean() == pytest.approx(theirs.mean(), rel=0.01)
+
+
+def test_normal_approximation_formulas() -> None:
+    # 50 % of P = 10 kW -> mu = 5 kW, sigma = 1 kW (truncation at 0 and 10 kW is negligible)
+    _mean, upper, _lower, _groups = sp.normal_approximation({(1, 10.0): 1}, {1: flat_gm(50.0, 10.0)})
+    assert upper.max() == pytest.approx(5.0 + Z99, rel=1e-5)
+    for correlation, sd in ((0.0, 2.0), (1.0, 4.0), (0.5, np.sqrt(4 + 0.5 * 12))):
+        _m, upper, _l, _g = sp.normal_approximation({(1, 10.0): 4}, {1: flat_gm(50.0, 10.0, correlation=correlation)})
+        assert upper.max() == pytest.approx(20.0 + Z99 * sd, rel=1e-5)
+    # on half of the time, no spread: variance f (1 - f) mu^2
+    _m, upper, _l, _g = sp.normal_approximation({(1, None): 1}, {1: flat_gm(2.0, 0.0, f=0.5)})
+    assert upper.max() == pytest.approx(1.0 + Z99)
+
+
+@pytest.mark.parametrize(("correlation", "expected"), [(0.0, 20.0 + Z99 * 2.0), (1.0, 20.0 + Z99 * 4.0)])
+def test_simulated_percentile_with_correlation(correlation: float, expected: float) -> None:
+    result = sp.simultaneous_power({(1, 10.0): 4}, {1: flat_gm(50.0, 10.0, correlation=correlation)}, candidates=1)
+    assert result.peak_kw == pytest.approx(expected, rel=0.02)
+
+
+def test_simulated_percentile_of_an_on_off_load_is_the_load() -> None:
+    # on half of the time: the 99th percentile is the full load, not mean + z sigma
+    result = sp.simultaneous_power({(1, None): 1}, {1: flat_gm(2.0, 0.0, f=0.5)}, candidates=1)
+    assert result.peak_kw == pytest.approx(2.0)
     assert result.peak_mean_kw == pytest.approx(1.0)
-    assert result.peak_kw == pytest.approx(1.0 + Z99 * 1.0)
 
 
 def test_peak_time_and_trend() -> None:
@@ -158,6 +203,13 @@ def test_peak_time_and_trend() -> None:
     assert result.feed_in_kw == pytest.approx(-3.0)
 
 
+def test_generation_gms_are_recognised() -> None:
+    (household,) = sp.gm_types_from_xlsx(XLSX[0])
+    ev, solar = sp.gm_types_from_xlsx(XLSX[1])
+    assert solar.is_generation
+    assert not household.is_generation and not ev.is_generation
+
+
 # --- plot --------------------------------------------------------------------------------------
 
 
@@ -166,21 +218,34 @@ def test_time_step_from_datetime() -> None:
     assert plot_gms.time_step_from_datetime(datetime(2026, 1, 14, 18, 0)) == sp.TimeStep("workday", 1, 72)
 
 
-def test_connection_distribution_sums_to_one_and_has_the_right_mean() -> None:
+def test_plotted_distribution_matches_the_calculation() -> None:
     (household,) = sp.gm_types_from_xlsx(XLSX[0])
     step = sp.TimeStep("workday", 1, 76)
-    parts = plot_gms.connection_distribution(household, None, step)
-    mean, _var = household.connection_moments(None)
-    assert len(parts) == 4
-    assert sum(p.weight for p in parts) == pytest.approx(1.0)
-    assert sum(p.weight * p.mean_kw for p in parts) == pytest.approx(mean[0, 0, 76])
-    edges, chance, atoms = plot_gms.binned_probability(parts)
-    assert chance.sum() + sum(atoms.values()) == pytest.approx(1.0, abs=1e-3)
-    assert list(atoms) == [0.0]
-    # the area under the line is the chance that at least one component is on
+    dx = 0.002
+    dist = plot_gms.connection_distribution(household, None, step, dx)
+    mean, var = household.connection_moments(None)
+    assert dist.chance.sum() == pytest.approx(1.0)
+    assert (dist.power_kw * dist.chance).sum() == pytest.approx(mean[0, 0, 76], abs=dx)
+    assert ((dist.power_kw - mean[0, 0, 76]) ** 2 * dist.chance).sum() == pytest.approx(var[0, 0, 76], rel=0.01)
     p_on = plot_gms.on_probabilities(household, step)
-    assert atoms[0.0] == pytest.approx(np.prod([1 - p for p in p_on]))
+    assert dist.off_chance == pytest.approx(np.prod([1 - p for p in p_on]))
     assert p_on[0] == pytest.approx(household.components[0].on_probability()[0, 0, 76])
+    assert dist.continuous().sum() == pytest.approx(1.0 - dist.off_chance)
+    edges = np.linspace(-0.3, 9.1, 97)  # not aligned with the grid
+    assert dist.binned(edges).sum() == pytest.approx(1.0 - dist.off_chance, abs=1e-6)
+
+
+def test_binning_has_no_jitter() -> None:
+    flat = plot_gms.GridDistribution(np.arange(0, 1000) * 0.01, np.full(1000, 0.001), 0.0, 0.0)
+    chance = flat.binned(np.linspace(0.0, 9.0, 31))  # 30 bins of 0.3 kW = 30 grid points each
+    np.testing.assert_allclose(chance, 0.03, rtol=1e-9)
+
+
+def test_plotted_load_has_no_negative_power() -> None:
+    gm = flat_gm(47.35, 100.0, f=0.4)
+    dist = plot_gms.connection_distribution(gm, 3.0, sp.TimeStep("workday", 1, 0), 0.01)
+    assert dist.chance[dist.power_kw < -0.005].sum() == 0.0
+    assert dist.chance[dist.power_kw > 3.005].sum() == 0.0
 
 
 # --- command line ------------------------------------------------------------------------------
@@ -197,6 +262,16 @@ def test_cli_writes_csvs_and_plot(tmp_path: Path) -> None:
     assert float(rows[0]["p1_kw"]) < 0  # solar feed-in
     assert (tmp_path / "result_by_gm.csv").exists()
     assert (tmp_path / "result_gms_20260704_1300.png").stat().st_size > 0
+
+
+def test_cli_no_generation_leaves_out_solar(tmp_path: Path) -> None:
+    args = [str(GNF), "--gm-xlsx", *map(str, XLSX), "--output", str(tmp_path / "r"), "--no-generation"]
+    assert sp.main(args) == 0
+    with open(tmp_path / "r.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert all(float(r["p1_kw"]) >= 0 for r in rows)
+    with open(tmp_path / "r_by_gm.csv", newline="") as fh:
+        assert "Example solar panels" not in {r["gm_type"] for r in csv.DictReader(fh)}
 
 
 def test_cli_stops_on_missing_gms_unless_skipped(tmp_path: Path) -> None:
