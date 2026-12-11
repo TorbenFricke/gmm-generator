@@ -1,0 +1,4 @@
+# Real network files and results stay local: only the synthetic example network may be committed.
+*.gnf
+!examples/example_network.gnf
+output/

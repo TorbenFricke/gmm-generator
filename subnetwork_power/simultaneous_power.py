@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""Simultaneous active power per subnetwork of a ``.gnf`` network file.
+
+A subnetwork is a group of nodes connected through closed links and cables. Transformers separate
+subnetworks, and so does a link or cable whose switch is open on one side (all of L1, L2 and L3 off).
+
+The GMs of all connections in a subnetwork are added up at every quarter hour of a workday and a
+weekend day in every month (2 x 12 x 96 time steps):
+
+- a GM component is *on* with probability ``f = clip(day_factor[t] * month_factor[m], 0, 1)`` and
+  then draws a load ``N(mu, sigma^2)``. Per connection this gives the mean ``f mu`` and the variance
+  ``f sigma^2 + f (1 - f) mu^2``. The (up to four) components of one GM are independent.
+- the trend of a GM, ``trend_day[t] * trend_month[m]``, is added as a deterministic load.
+- connections with the same GM type have that type's correlation (0: independent, 1: they all draw
+  the same value, e.g. solar panels under the same sky). Different GM types are independent.
+- the total is treated as a normal distribution. The simultaneous power is its ``--percentile``
+  (default 99 %), maximised over all time steps. The largest feed-in is the lowest value of the
+  opposite percentile (1 %).
+
+Units: ``P`` of a GM on a connection is given in MW in the ``.gnf`` file. ``Average``, ``Deviation``
+and the trend are in % of ``P``. For a GM without ``P`` (e.g. a standard household load) they are in
+kW. Results are in kW. Phases, currents, cos phi and voltage drops are ignored.
+
+GM definitions are read from the ``[GM TYPE]`` section of the ``.gnf`` file and from xlsx files
+(``--gm-xlsx``, any number), matched by name (case and surrounding spaces ignored). An xlsx
+definition replaces a ``.gnf`` definition with the same name, and a later xlsx file replaces an
+earlier one. The xlsx layout is the one of ``grid-gmm --save-xlsx``: a header row with ``Name``,
+``Correlation``, ``Average[s]``, ``Deviation[s]``, ``Workday[s,i]``, ``Weekend[s,i]``,
+``Month[s,i]``, ``TrendWorkday[i]``, ``TrendWeekend[i]`` and ``TrendMonth[i]`` (``s`` = 1..4), and
+one row per GM.
+
+Usage:
+    python subnetwork_power/simultaneous_power.py NETWORK.gnf [--gm-xlsx A.xlsx [B.xlsx ...]]
+        [--percentile 99] [--output STEM] [--no-gnf-gms] [--skip-missing]
+        [--plot-time "2026-01-15 18:00" [--plot-file PNG]]
+
+``--plot-time`` also plots the power distribution of one connection for all GMs (type and P) in the
+network at that time stamp, overlaid in one plot: chance per power bin on the y axis, power on the x axis.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import re
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from statistics import NormalDist
+from typing import Optional, SupportsInt, Union
+
+import numpy as np
+
+INTERVALS_PER_DAY = 96
+MONTHS_PER_YEAR = 12
+DAY_TYPES = ("workday", "weekend")
+#: Shape of all time arrays: (day type, month, quarter hour).
+TIME_SHAPE = (len(DAY_TYPES), MONTHS_PER_YEAR, INTERVALS_PER_DAY)
+#: Number of GM components (parameter sets) per GM type.
+NUM_SETS = 4
+MW_TO_KW = 1000.0
+PERCENT = 100.0
+DEFAULT_PERCENTILE = 99.0
+#: Sections whose elements connect two nodes without joining them into one subnetwork.
+SEPARATING_SECTION_WORDS = ("TRANSFORMER",)
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_OUTPUT_DIR = HERE / "output"
+
+CellValue = Union[str, float]
+#: A GM on a connection: (GM type number, P in kW or ``None``).
+GmKey = tuple[int, Optional[float]]
+
+
+# --- .gnf file ---------------------------------------------------------------------------------
+
+_SECTION_RE = re.compile(r"^\[(.*)\]$")
+_FIELD_RE = re.compile(r"(\w+):('(?:[^']|'')*'|\S*)")
+_FACTOR_RE = re.compile(r"f(\d+)")
+
+
+def parse_fields(text: str) -> dict[str, str]:
+    """``Key:value Key:'quoted value'`` -> dict. Quotes are removed and ``''`` becomes ``'``."""
+    fields = {}
+    for key, value in _FIELD_RE.findall(text):
+        if len(value) >= 2 and value[0] == value[-1] == "'":
+            value = value[1:-1].replace("''", "'")
+        fields[key] = value
+    return fields
+
+
+def to_float(value: object) -> float | None:
+    """Number from a file value; accepts a decimal comma. Empty or missing -> ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    return float(text.replace(",", "."))
+
+
+@dataclass
+class GnfObject:
+    """One element of a ``.gnf`` section: its ``#Tag fields`` lines in file order."""
+
+    section: str
+    lines: list[tuple[str, dict[str, str]]] = field(default_factory=list)
+
+    @property
+    def general(self) -> dict[str, str]:
+        return self.first("General") or {}
+
+    def first(self, tag: str) -> dict[str, str] | None:
+        return next((fields for t, fields in self.lines if t == tag), None)
+
+    def all(self, tag: str) -> list[dict[str, str]]:
+        return [fields for t, fields in self.lines if t == tag]
+
+
+def read_gnf(path: str | Path) -> dict[str, list[GnfObject]]:
+    """Section name (without brackets) -> objects. Every ``#General`` line starts a new object."""
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252")
+
+    sections: dict[str, list[GnfObject]] = defaultdict(list)
+    section: str | None = None
+    current: GnfObject | None = None
+    for line in text.splitlines():
+        line = line.strip()
+        match = _SECTION_RE.match(line)
+        if match:
+            section = match.group(1).strip() or None
+            current = None
+            continue
+        if section is None or not line.startswith("#"):
+            continue
+        tag, _, rest = line[1:].partition(" ")
+        if tag == "General" or current is None:
+            current = GnfObject(section)
+            sections[section].append(current)
+        current.lines.append((tag, parse_fields(rest)))
+    return dict(sections)
+
+
+# --- GM types ----------------------------------------------------------------------------------
+
+
+def _day_month(day: np.ndarray, month: np.ndarray) -> np.ndarray:
+    """(2, 96) day factors x (12,) month factors -> (2, 12, 96)."""
+    return day[:, None, :] * month[None, :, None]
+
+
+@dataclass(frozen=True, eq=False)
+class GmComponent:
+    """One parameter set of a GM. ``average``/``deviation`` in % of P, or in kW for a GM without P."""
+
+    average: float
+    deviation: float
+    workday: np.ndarray
+    weekend: np.ndarray
+    month: np.ndarray
+
+    def on_probability(self) -> np.ndarray:
+        return np.clip(_day_month(np.stack([self.workday, self.weekend]), self.month), 0.0, 1.0)
+
+
+@dataclass(frozen=True, eq=False)
+class GmTrend:
+    """Deterministic part of a GM, in the same unit as ``Average``."""
+
+    workday: np.ndarray
+    weekend: np.ndarray
+    month: np.ndarray
+
+    def values(self) -> np.ndarray:
+        return _day_month(np.stack([self.workday, self.weekend]), self.month)
+
+
+@dataclass(frozen=True, eq=False)
+class GmType:
+    name: str
+    components: tuple[GmComponent, ...]
+    correlation: float = 0.0
+    trend: GmTrend | None = None
+    source: str = ""
+
+    def connection_moments(self, p_kw: float | None) -> tuple[np.ndarray, np.ndarray]:
+        """Mean and variance (kW, kW^2) of one connection at every time step, shape ``TIME_SHAPE``."""
+        scale = p_kw / PERCENT if p_kw is not None else 1.0
+        mean = np.zeros(TIME_SHAPE)
+        var = np.zeros(TIME_SHAPE)
+        for comp in self.components:
+            f = comp.on_probability()
+            mu = comp.average * scale
+            sigma = comp.deviation * scale
+            mean += f * mu
+            var += f * sigma**2 + f * (1.0 - f) * mu**2
+        if self.trend is not None:
+            mean += self.trend.values() * scale
+        return mean, var
+
+
+def name_key(name: str) -> str:
+    return name.strip().casefold()
+
+
+def _factors(fields: Mapping[str, object] | None, length: int) -> np.ndarray:
+    """``f1 .. fN`` values -> array; missing values are 0."""
+    values = np.zeros(length)
+    for key, value in (fields or {}).items():
+        match = _FACTOR_RE.fullmatch(key)
+        number = to_float(value)
+        if match and number is not None and 1 <= int(match.group(1)) <= length:
+            values[int(match.group(1)) - 1] = number
+    return values
+
+
+def gm_types_from_gnf(
+    sections: Mapping[str, list[GnfObject]], source: str = ".gnf"
+) -> tuple[dict[int, str], list[GmType]]:
+    """GM type number -> name for all types, and the types that are fully defined in the file.
+
+    A type without any ``#GM<s>`` line only names the type; its definition must come from an xlsx file.
+    """
+    names: dict[int, str] = {}
+    types: list[GmType] = []
+    for obj in sections.get("GM TYPE", []):
+        general = obj.general
+        number = to_float(general.get("Number"))
+        if number is None:
+            continue
+        name = general.get("GMtype", "").strip() or f"GM type {int(number)}"
+        names[int(number)] = name
+        components = []
+        for s in range(1, NUM_SETS + 1):
+            params = obj.first(f"GM{s}")
+            average = to_float((params or {}).get("Average"))
+            if average is None:
+                continue
+            components.append(
+                GmComponent(
+                    average=average,
+                    deviation=to_float(params.get("StandardDeviation")) or 0.0,  # type: ignore[union-attr]
+                    workday=_factors(obj.first(f"WorkDays{s}"), INTERVALS_PER_DAY),
+                    weekend=_factors(obj.first(f"WeekendDays{s}"), INTERVALS_PER_DAY),
+                    month=_factors(obj.first(f"Months{s}"), MONTHS_PER_YEAR),
+                )
+            )
+        trend = None
+        if obj.first("TrendWorkDays") is not None or obj.first("TrendWeekendDays") is not None:
+            trend = GmTrend(
+                workday=_factors(obj.first("TrendWorkDays"), INTERVALS_PER_DAY),
+                weekend=_factors(obj.first("TrendWeekendDays"), INTERVALS_PER_DAY),
+                month=_factors(obj.first("TrendMonths"), MONTHS_PER_YEAR),
+            )
+        if components or trend is not None:
+            types.append(GmType(name, tuple(components), _correlation(general.get("Correlation")), trend, source))
+    return names, types
+
+
+def _correlation(value: object) -> float:
+    return float(np.clip(to_float(value) or 0.0, 0.0, 1.0))
+
+
+# --- xlsx files --------------------------------------------------------------------------------
+
+_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS = {"m": _MAIN_NS}
+_CELL_REF_RE = re.compile(r"([A-Z]+)")
+
+
+def _column_index(ref: str) -> int:
+    """``"C7"`` -> 2."""
+    index = 0
+    for letter in _CELL_REF_RE.match(ref).group(1):  # type: ignore[union-attr]
+        index = index * 26 + ord(letter) - 64
+    return index - 1
+
+
+def read_xlsx_rows(path: str | Path) -> list[tuple[str, list[dict[int, CellValue]]]]:
+    """Every sheet as (name, rows); a row maps 0-based column index -> value. Standard library only."""
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            for si in ET.fromstring(zf.read("xl/sharedStrings.xml")).findall("m:si", _NS):
+                parts = si.findall("m:t", _NS) + si.findall("m:r/m:t", _NS)
+                shared.append("".join(t.text or "" for t in parts))
+
+        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        targets = {rel.get("Id"): rel.get("Target", "") for rel in rels}
+        sheets = []
+        for sheet in ET.fromstring(zf.read("xl/workbook.xml")).iterfind("m:sheets/m:sheet", _NS):
+            target = targets[sheet.get(f"{{{_REL_NS}}}id")]
+            member = target.lstrip("/") if target.startswith("/") else f"xl/{target}"
+            rows = []
+            for row in ET.fromstring(zf.read(member)).iter(f"{{{_MAIN_NS}}}row"):
+                values: dict[int, CellValue] = {}
+                next_col = 0
+                for cell in row.findall("m:c", _NS):
+                    ref = cell.get("r")
+                    col = _column_index(ref) if ref else next_col
+                    next_col = col + 1
+                    kind = cell.get("t", "n")
+                    if kind == "inlineStr":
+                        values[col] = "".join(t.text or "" for t in cell.iter(f"{{{_MAIN_NS}}}t"))
+                        continue
+                    raw = cell.findtext("m:v", None, _NS)
+                    if raw is None:
+                        continue
+                    if kind == "s":
+                        values[col] = shared[int(raw)]
+                    elif kind in ("str", "e"):
+                        values[col] = raw
+                    else:
+                        values[col] = float(raw)
+                rows.append(values)
+            sheets.append((sheet.get("name", ""), rows))
+    return sheets
+
+
+def _header_key(text: object) -> str:
+    return re.sub(r"\s+", "", str(text)).casefold()
+
+
+class _XlsxRow:
+    """One data row of a GM sheet, read by column name."""
+
+    def __init__(self, header: Mapping[str, int], values: Mapping[int, CellValue]) -> None:
+        self.header = header
+        self.values = values
+
+    def cell(self, column: str) -> CellValue | None:
+        col = self.header.get(_header_key(column))
+        value = self.values.get(col) if col is not None else None
+        return None if value is None or str(value).strip() == "" else value
+
+    def factors(self, prefix: str, length: int) -> dict[str, CellValue | None]:
+        """``f1 .. fN`` from the columns ``<prefix>1] .. <prefix>N]``, e.g. prefix ``"Workday[1,"``."""
+        return {f"f{i}": self.cell(f"{prefix}{i}]") for i in range(1, length + 1)}
+
+    def has_any(self, prefix: str, length: int) -> bool:
+        return any(v is not None for v in self.factors(prefix, length).values())
+
+    def gm_type(self, source: str) -> GmType | None:
+        name = self.cell("Name")
+        if name is None:
+            return None
+        components = []
+        for s in range(1, NUM_SETS + 1):
+            average = to_float(self.cell(f"Average[{s}]"))
+            if average is None:
+                continue
+            components.append(
+                GmComponent(
+                    average=average,
+                    deviation=to_float(self.cell(f"Deviation[{s}]")) or 0.0,
+                    workday=_factors(self.factors(f"Workday[{s},", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
+                    weekend=_factors(self.factors(f"Weekend[{s},", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
+                    month=_factors(self.factors(f"Month[{s},", MONTHS_PER_YEAR), MONTHS_PER_YEAR),
+                )
+            )
+        trend = None
+        if self.has_any("TrendWorkday[", INTERVALS_PER_DAY) or self.has_any("TrendWeekend[", INTERVALS_PER_DAY):
+            trend = GmTrend(
+                workday=_factors(self.factors("TrendWorkday[", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
+                weekend=_factors(self.factors("TrendWeekend[", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
+                month=_factors(self.factors("TrendMonth[", MONTHS_PER_YEAR), MONTHS_PER_YEAR),
+            )
+        return GmType(str(name).strip(), tuple(components), _correlation(self.cell("Correlation")), trend, source)
+
+
+def gm_types_from_xlsx(path: str | Path) -> list[GmType]:
+    """GM types in an xlsx file: one row per GM under a header row that has a ``Name`` column."""
+    types = []
+    for _sheet, rows in read_xlsx_rows(path):
+        rows = [r for r in rows if any(str(v).strip() for v in r.values())]
+        if not rows:
+            continue
+        header = {_header_key(v): col for col, v in rows[0].items() if str(v).strip()}
+        if "name" not in header:
+            continue
+        for values in rows[1:]:
+            gm = _XlsxRow(header, values).gm_type(str(path))
+            if gm is not None:
+                types.append(gm)
+    return types
+
+
+def build_gm_library(gnf_types: Iterable[GmType], xlsx_paths: Sequence[str | Path] = ()) -> dict[str, GmType]:
+    """Name key -> GM type. xlsx definitions replace ``.gnf`` ones; later xlsx files replace earlier ones."""
+    library = {name_key(gm.name): gm for gm in gnf_types}
+    for path in xlsx_paths:
+        for gm in gm_types_from_xlsx(path):
+            library[name_key(gm.name)] = gm
+    return library
+
+
+# --- network topology --------------------------------------------------------------------------
+
+
+class _UnionFind:
+    def __init__(self) -> None:
+        self.parent: dict[str, str] = {}
+
+    def find(self, item: str) -> str:
+        self.parent.setdefault(item, item)
+        root = item
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while self.parent[item] != root:
+            self.parent[item], item = root, self.parent[item]
+        return root
+
+    def union(self, a: str, b: str) -> None:
+        self.parent[self.find(a)] = self.find(b)
+
+
+def _conducts(general: Mapping[str, str]) -> bool:
+    """False if one side of the branch has a switch state given and L1, L2 and L3 are all open."""
+    for side in (1, 2):
+        states = [to_float(general.get(f"SwitchState{side}_{phase}")) for phase in ("L1", "L2", "L3")]
+        given = [s for s in states if s is not None]
+        if given and all(s == 0 for s in given):
+            return False
+    return True
+
+
+@dataclass
+class Subnetwork:
+    label: str
+    sheet: str
+    x: float | None
+    y: float | None
+    nodes: int
+    sources: int
+    connections: int
+    #: (GM type number, P in kW or None) -> number of connections with that GM.
+    gm_counts: Counter = field(default_factory=Counter)
+
+
+def find_subnetworks(sections: Mapping[str, list[GnfObject]]) -> list[Subnetwork]:
+    """Subnetworks with at least one source or one GM, labelled S1, S2, ... by sheet and position."""
+    uf = _UnionFind()
+    positions: dict[str, tuple[str, float | None, float | None]] = {}
+    for obj in sections.get("NODE", []):
+        guid = obj.general.get("GUID")
+        if guid:
+            uf.find(guid)
+            pres = obj.first("Presentation") or {}
+            positions[guid] = (pres.get("Sheet", ""), to_float(pres.get("X")), to_float(pres.get("Y")))
+
+    for name, objects in sections.items():
+        if any(word in name.upper() for word in SEPARATING_SECTION_WORDS):
+            continue
+        for obj in objects:
+            general = obj.general
+            node1, node2 = general.get("Node1"), general.get("Node2")
+            if node1 and node2 and _conducts(general):
+                uf.union(node1, node2)
+
+    sources: Counter = Counter()
+    source_positions: dict[str, tuple[str, float | None, float | None]] = {}
+    for obj in sections.get("SOURCE", []):
+        node = obj.general.get("Node")
+        if not node:
+            continue
+        root = uf.find(node)
+        sources[root] += 1
+        pres = obj.first("Presentation") or {}
+        source_positions.setdefault(root, (pres.get("Sheet", ""), to_float(pres.get("X")), to_float(pres.get("Y"))))
+
+    connections: Counter = Counter()
+    gm_counts: dict[str, Counter] = defaultdict(Counter)
+    for objects in sections.values():
+        for obj in objects:
+            node = obj.general.get("Node")
+            gms = obj.all("GM")
+            if not node or not gms:
+                continue
+            root = uf.find(node)
+            connections[root] += 1
+            for gm in gms:
+                number = to_float(gm.get("GMTypeNumber"))
+                if number is None:
+                    continue
+                p_mw = to_float(gm.get("P"))
+                p_kw = round(p_mw * MW_TO_KW, 9) if p_mw is not None else None
+                gm_counts[root][(int(number), p_kw)] += 1
+
+    node_counts = Counter(uf.find(guid) for guid in positions)
+    sheet_names = {obj.general.get("GUID", ""): obj.general.get("Name", "") for obj in sections.get("SHEET", [])}
+    roots = set(sources) | set(gm_counts)
+
+    def position(root: str) -> tuple[str, float | None, float | None]:
+        if root in source_positions:
+            return source_positions[root]
+        return next((positions[g] for g in positions if uf.find(g) == root), ("", None, None))
+
+    def sort_key(root: str) -> tuple:
+        sheet, x, y = position(root)
+        return (sheet_names.get(sheet, sheet), y if y is not None else np.inf, x if x is not None else np.inf, root)
+
+    subnetworks = []
+    for i, root in enumerate(sorted(roots, key=sort_key), start=1):
+        sheet, x, y = position(root)
+        subnetworks.append(
+            Subnetwork(
+                label=f"S{i}",
+                sheet=sheet_names.get(sheet, sheet),
+                x=x,
+                y=y,
+                nodes=node_counts[root],
+                sources=sources[root],
+                connections=connections[root],
+                gm_counts=gm_counts[root],
+            )
+        )
+    return subnetworks
+
+
+# --- simultaneous power ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TimeStep:
+    day_type: str
+    month: int
+    interval: int  # 0-based quarter hour
+
+    @property
+    def clock(self) -> str:
+        minutes = self.interval * 15
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    @classmethod
+    def from_index(cls, index: Sequence[SupportsInt]) -> TimeStep:
+        day, month, interval = (int(i) for i in index)
+        return cls(DAY_TYPES[day], month + 1, interval)
+
+
+@dataclass
+class PowerResult:
+    peak_kw: float
+    peak_time: TimeStep
+    peak_mean_kw: float
+    feed_in_kw: float
+    feed_in_time: TimeStep
+    #: (GM type number, P in kW or None) -> mean load of all those connections at the peak time.
+    mean_at_peak_kw: dict[GmKey, float]
+
+
+def simultaneous_power(
+    gm_counts: Mapping[GmKey, int], gm_types: Mapping[int, GmType], percentile: float = DEFAULT_PERCENTILE
+) -> PowerResult:
+    """Simultaneous power of a group of connections; ``gm_types`` maps every used type number to a GM."""
+    if not 50.0 < percentile < 100.0:
+        raise ValueError("percentile must be between 50 and 100")
+    z = NormalDist().inv_cdf(percentile / PERCENT)
+    mean_total = np.zeros(TIME_SHAPE)
+    var_total = np.zeros(TIME_SHAPE)
+    group_means: dict[GmKey, np.ndarray] = {}
+
+    by_number: dict[int, list[tuple[float | None, int]]] = defaultdict(list)
+    for (number, p_kw), count in gm_counts.items():
+        by_number[number].append((p_kw, count))
+    for number, uses in by_number.items():
+        gm = gm_types[number]
+        sum_var = np.zeros(TIME_SHAPE)
+        sum_sd = np.zeros(TIME_SHAPE)
+        for p_kw, count in uses:
+            mean, var = gm.connection_moments(p_kw)
+            group_means[(number, p_kw)] = count * mean
+            mean_total += count * mean
+            sum_var += count * var
+            sum_sd += count * np.sqrt(var)
+        # Var(sum) = sum_i v_i + rho * sum_{i != j} s_i s_j
+        var_total += (1.0 - gm.correlation) * sum_var + gm.correlation * sum_sd**2
+
+    spread = z * np.sqrt(var_total)
+    upper = mean_total + spread
+    lower = mean_total - spread
+    peak = np.unravel_index(np.argmax(upper), TIME_SHAPE)
+    feed_in = np.unravel_index(np.argmin(lower), TIME_SHAPE)
+    return PowerResult(
+        peak_kw=float(upper[peak]),
+        peak_time=TimeStep.from_index(peak),
+        peak_mean_kw=float(mean_total[peak]),
+        feed_in_kw=float(lower[feed_in]),
+        feed_in_time=TimeStep.from_index(feed_in),
+        mean_at_peak_kw={key: float(values[peak]) for key, values in group_means.items()},
+    )
+
+
+# --- command line ------------------------------------------------------------------------------
+
+
+def _fmt(value: float | None, digits: int = 2) -> str:
+    return "" if value is None else f"{value:.{digits}f}"
+
+
+def _write_csv(path: Path, header: Sequence[str], rows: Iterable[Sequence[object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Simultaneous power per subnetwork of a .gnf network file.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("gnf", type=Path, help="Network file (.gnf).")
+    parser.add_argument(
+        "--gm-xlsx",
+        type=Path,
+        nargs="+",
+        action="extend",
+        default=[],
+        metavar="XLSX",
+        help="xlsx files with GM definitions (one row per GM, matched by name). May be given more than once.",
+    )
+    parser.add_argument("--percentile", type=float, default=DEFAULT_PERCENTILE, help="Percentile of the load (%%).")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Stem of the output files <STEM>.csv and <STEM>_by_gm.csv (default: output/<gnf name>).",
+    )
+    parser.add_argument(
+        "--no-gnf-gms", action="store_true", help="Ignore GM definitions in the .gnf file; use only the xlsx files."
+    )
+    parser.add_argument(
+        "--skip-missing", action="store_true", help="Leave out GMs without a definition instead of stopping."
+    )
+    parser.add_argument(
+        "--plot-time",
+        type=datetime.fromisoformat,
+        default=None,
+        metavar="YYYY-MM-DD HH:MM",
+        help="Also plot all GMs in the network overlaid for one connection at this time stamp "
+        "(month, workday/weekend and quarter hour are used; the year is ignored).",
+    )
+    parser.add_argument(
+        "--plot-file", type=Path, default=None, help="Plot file (default: <STEM>_gms_<time stamp>.png)."
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    sections = read_gnf(args.gnf)
+    type_names, gnf_types = gm_types_from_gnf(sections, source=args.gnf.name)
+    library = build_gm_library([] if args.no_gnf_gms else gnf_types, args.gm_xlsx)
+    subnetworks = find_subnetworks(sections)
+
+    used = sorted({number for sub in subnetworks for number, _p in sub.gm_counts})
+    gm_types: dict[int, GmType] = {}
+    missing = []
+    for number in used:
+        name = type_names.get(number, f"GM type {number}")
+        gm = library.get(name_key(name))
+        if gm is None:
+            missing.append(f"{number}: {name}")
+        else:
+            gm_types[number] = gm
+    if missing:
+        message = "No definition for GM type(s):\n  " + "\n  ".join(missing)
+        if not args.skip_missing:
+            print(message + "\nAdd them with --gm-xlsx, or pass --skip-missing to leave them out.", file=sys.stderr)
+            return 1
+        print(message + "\nThese GMs are left out (--skip-missing).", file=sys.stderr)
+
+    print("GM definitions used:")
+    for number, gm in gm_types.items():
+        print(f"  {number:>3}  {gm.name}  ({gm.source})")
+
+    summary_rows = []
+    gm_rows = []
+    for sub in subnetworks:
+        counts = {key: n for key, n in sub.gm_counts.items() if key[0] in gm_types}
+        result = simultaneous_power(counts, gm_types, args.percentile)
+        per_connection = result.peak_kw / sub.connections if sub.connections else None
+        summary_rows.append(
+            [
+                sub.label, sub.sheet, _fmt(sub.x, 0), _fmt(sub.y, 0), sub.nodes, sub.sources, sub.connections,
+                _fmt(result.peak_kw), _fmt(per_connection), _fmt(result.peak_mean_kw),
+                result.peak_time.month, result.peak_time.day_type, result.peak_time.clock,
+                _fmt(result.feed_in_kw), result.feed_in_time.month, result.feed_in_time.day_type,
+                result.feed_in_time.clock,
+            ]
+        )  # fmt: skip
+        for (number, p_kw), mean in sorted(result.mean_at_peak_kw.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0)):
+            gm = gm_types[number]
+            gm_rows.append(
+                [sub.label, number, gm.name, _fmt(p_kw, 3), sub.gm_counts[(number, p_kw)], _fmt(mean), gm.source]
+            )
+
+    stem = args.output or DEFAULT_OUTPUT_DIR / args.gnf.stem
+    summary_path = stem.with_name(stem.name + ".csv")
+    by_gm_path = stem.with_name(stem.name + "_by_gm.csv")
+    summary_header = [
+        "subnetwork", "sheet", "x", "y", "nodes", "sources", "connections",
+        f"p{args.percentile:g}_kw", "per_connection_kw", "mean_at_peak_kw", "peak_month", "peak_day_type", "peak_time",
+        f"p{100 - args.percentile:g}_kw", "feed_in_month", "feed_in_day_type", "feed_in_time",
+    ]  # fmt: skip
+    _write_csv(summary_path, summary_header, summary_rows)
+    _write_csv(
+        by_gm_path,
+        ["subnetwork", "gm_number", "gm_type", "p_kw", "count", "mean_at_peak_kw", "definition_source"],
+        gm_rows,
+    )
+
+    print(f"\nSimultaneous power, P{args.percentile:g} (kW); lowest P{100 - args.percentile:g} as feed-in:")
+    print(f"{'':6}{'sources':>8}{'conn.':>7}{'peak kW':>10}{'kW/conn.':>10}  {'peak at':<22}{'feed-in kW':>11}")
+    for row in summary_rows:
+        label, _sheet, _x, _y, _nodes, n_sources, n_conn, peak, per_conn, _mean, month, day, clock = row[:13]
+        feed_in = row[13]
+        when = f"month {month:>2}, {day} {clock}"
+        print(f"{label:<6}{n_sources:>8}{n_conn:>7}{peak:>10}{per_conn:>10}  {when:<22}{feed_in:>11}")
+    print(f"\nWrote {summary_path}\nWrote {by_gm_path}")
+
+    if args.plot_time is not None:
+        from plot_gms import plot_gm_distributions, time_step_from_datetime
+
+        step = time_step_from_datetime(args.plot_time)
+        keys = {key for sub in subnetworks for key in sub.gm_counts if key[0] in gm_types}
+        plot_path = args.plot_file or stem.with_name(f"{stem.name}_gms_{args.plot_time:%Y%m%d_%H%M}.png")
+        when = f"month {step.month}, {step.day_type} {step.clock}"
+        title = f"GMs per connection at {args.plot_time:%Y-%m-%d %H:%M} ({when})"
+        plot_gm_distributions({key: gm_types[key[0]] for key in keys}, step, plot_path, title)
+        print(f"Wrote {plot_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
