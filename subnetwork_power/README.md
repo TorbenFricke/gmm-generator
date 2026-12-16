@@ -43,9 +43,10 @@ python subnetwork_power/simultaneous_power.py subnetwork_power/examples/example_
   at the peak time, and where the definition came from.
 - **Plot**: all GMs (type and P) of the network overlaid in one plot for one connection, at the
   given time stamp. Power is on the x axis and the chance per power bin on the y axis. All GMs share
-  the same bins, so the lines can be compared directly. Each line includes P(on) at that moment: the
-  area under it is the chance that the GM is on, and P(on) of each component is in the legend. The
-  chance that a GM is completely off (0 kW, or the trend value) is marked with a triangle on top of
+  the same bins, so the lines can be compared directly. The line of a device includes P(on) at that
+  moment (in the legend): the area under it is the chance that the device is on. The area under a
+  base load is 1, and the legend gives the weight of each of its distributions. The
+  chance that a device is completely off (0 kW, or the trend value) is marked with a triangle on top of
   the plot. The y axis is scaled to the lines, so these large off-chances do not flatten them.
 
 ## Subnetworks
@@ -77,27 +78,41 @@ factor cells count as 0. Other columns (`Cos`, `Indicator`, …) are ignored.
 
 ## Model
 
-The script uses the same model as the rest of the engine (`grid_gmm`). For one connection with a GM
-at time step (day type d, month m, quarter hour t):
+There are two kinds of GM. A GM with `P` on the connection is a **device**; a GM without `P` is a
+**base load**. Both are evaluated per time step (day type d, month m, quarter hour t).
+
+**Base load** (for example a household without its large devices): a mixture of up to four normal
+distributions, for example standby, normal and peak use.
+
+- A connection is in exactly one distribution at a time, so it always has a load and is never "off".
+- The weight of distribution k is `day_k[d,t] · month_k[m]`, divided by the sum over all
+  distributions so that the weights add up to 1. The factors in the file do not have to.
+- Each distribution is `N(μ_k, σ_k²)` in kW, truncated to `[0, ∞)` and rescaled separately, so the
+  weights stay as given.
+- Connections are independent; a correlation on a base load is ignored.
+- A base load with one distribution is always on. If that is a device whose `P` is missing, the
+  result is far too high, so the script prints a warning.
+
+**Device**: the same model as the rest of the engine (`grid_gmm`).
 
 - component k is on with probability `p(on) = clip(day_k[d,t] · month_k[m], 0, 1)`, and then draws
   its load from `N(μ_k, σ_k²)` truncated to `[0, P]`. This is the engine's load model
   (`grid_gmm.model.GaussianComponent`), so a load is never negative and never above `P`.
-  - A GM without `P` has no known maximum and is truncated to `[0, ∞)`.
   - A component with a negative average is generation (solar panels, around their trend). The
     engine has no generation model, so it is not truncated. Use `--no-generation` to leave such
     GMs out.
-- the components of one GM are independent.
+- if a device has several components, they are independent.
 - the trend `trend_day[d,t] · trend_month[m]` is added as a fixed load.
 - **Units:** `P` on a connection is in MW in the `.gnf` file. `Average`, `Deviation` and the trend are
-  in % of `P`. A GM without `P` (such as a standard household load) has them in kW.
+  in % of `P`. For a base load they are in kW.
 
 The total of a subnetwork is simulated with Monte Carlo, as in the engine's `MonteCarloEngine`: per
-component, the number of connections that are on is `Binomial(count, p(on))`, and each of them draws
-its load. The simultaneous power is the `P`th percentile of the simulated totals, and the feed-in is
+device component, the number of connections that are on is `Binomial(count, p(on))`; per base load,
+the connections are divided over its distributions with a multinomial draw. Each of them draws its
+load. The simultaneous power is the `P`th percentile of the simulated totals, and the feed-in is
 the `(100 − P)`th percentile.
 
-Connections with the same GM type have that type's correlation ρ. With ρ = 0 they are independent,
+Devices with the same GM type have that type's correlation ρ. With ρ = 0 they are independent,
 as in the engine. With ρ = 1 they are all on together and draw the same quantile of their load, as
 with solar panels under one sky. In between, a Gaussian copula with correlation ρ is used. Different
 GM types are independent.
