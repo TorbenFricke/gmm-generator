@@ -73,13 +73,16 @@ GM. The script reads every sheet that has a `Name` column. Columns:
 
 `Name`, `Correlation`, `Average[s]`, `Deviation[s]`, `Workday[s,i]`, `Weekend[s,i]`, `Month[s,m]`
 (s = 1..4 components, i = 1..96 quarter hours, m = 1..12), and optionally `TrendWorkday[i]`,
-`TrendWeekend[i]`, `TrendMonth[m]`. A component with an empty `Average[s]` is not used, and empty
-factor cells count as 0. Other columns (`Cos`, `Indicator`, …) are ignored.
+`TrendWeekend[i]`, `TrendMonth[m]`. A set whose `Average[s]` is empty, or that has only zeros, is not used.
+Otherwise the script stops with an error if one of its columns is missing from the file, if
+`Deviation[s]` is empty, or if all its day or month factors are empty. A single empty factor cell
+counts as 0. Other columns (`Cos`, `Indicator`, …) are ignored.
 
 ## Model
 
-There are two kinds of GM. A GM with `P` on the connection is a **device**; a GM without `P` is a
-**base load**. Both are evaluated per time step (day type d, month m, quarter hour t).
+There are two kinds of GM, told apart by the number of distributions (μ and σ) in the definition. A
+GM with one is a **device**; a GM with more than one (up to four) is a **base load**. The console
+output lists the kind of every GM. Both are evaluated per time step (day type d, month m, quarter hour t).
 
 **Base load** (for example a household without its large devices): a mixture of up to four normal
 distributions, for example standby, normal and peak use.
@@ -90,24 +93,23 @@ distributions, for example standby, normal and peak use.
 - Each distribution is `N(μ_k, σ_k²)` in kW, truncated to `[0, ∞)` and rescaled separately, so the
   weights stay as given.
 - Connections are independent; a correlation on a base load is ignored.
-- A base load with one distribution is always on. If that is a device whose `P` is missing, the
-  result is far too high, so the script prints a warning.
+- The power is in the GM itself. A `P` on the connection is ignored, with a warning.
 
-**Device**: the same model as the rest of the engine (`grid_gmm`).
+**Device**: the same model as the rest of the engine (`grid_gmm`). It needs a `P` on every connection;
+the script stops if one is missing.
 
-- component k is on with probability `p(on) = clip(day_k[d,t] · month_k[m], 0, 1)`, and then draws
-  its load from `N(μ_k, σ_k²)` truncated to `[0, P]`. This is the engine's load model
+- the device is on with probability `p(on) = clip(day[d,t] · month[m], 0, 1)`, and then draws
+  its load from `N(μ, σ²)` truncated to `[0, P]`. This is the engine's load model
   (`grid_gmm.model.GaussianComponent`), so a load is never negative and never above `P`.
-  - A component with a negative average is generation (solar panels, around their trend). The
+  - A device with a negative average is generation (solar panels, around their trend). The
     engine has no generation model, so it is not truncated. Use `--no-generation` to leave such
     GMs out.
-- if a device has several components, they are independent.
 - the trend `trend_day[d,t] · trend_month[m]` is added as a fixed load.
 - **Units:** `P` on a connection is in MW in the `.gnf` file. `Average`, `Deviation` and the trend are
   in % of `P`. For a base load they are in kW.
 
 The total of a subnetwork is simulated with Monte Carlo, as in the engine's `MonteCarloEngine`: per
-device component, the number of connections that are on is `Binomial(count, p(on))`; per base load,
+device type, the number of connections that are on is `Binomial(count, p(on))`; per base load,
 the connections are divided over its distributions with a multinomial draw. Each of them draws its
 load. The simultaneous power is the `P`th percentile of the simulated totals, and the feed-in is
 the `(100 − P)`th percentile.
