@@ -80,6 +80,41 @@ def test_xlsx_trend_on_workdays_only_is_kept(tmp_path: Path) -> None:
     assert gm.trend is not None and gm.trend.workday[0] == -50.0 and gm.trend.weekend[0] == 0.0
 
 
+def write_household(path: Path, change: dict[str, object], drop: str = "") -> Path:
+    """The example base load with some cells changed, and without the columns that start with ``drop``."""
+    row = {**make_examples.gm_xlsx_row("Example household"), **change}
+    columns = [c for c in make_examples.xlsx_columns() if not (drop and c.startswith(drop))]
+    return make_examples.write_xlsx(path, [columns, [row.get(c) for c in columns]])
+
+
+@pytest.mark.parametrize(
+    ("drop", "message"),
+    [
+        ("Workday[2,", r"96 column\(s\) missing for distribution 2: Workday\[2,1\]"),
+        ("Month[1,12]", r"1 column\(s\) missing for distribution 1: Month\[1,12\]"),
+        ("Deviation[2]", r"missing for distribution 2: Deviation\[2\]"),
+        ("Average[2]", r"no Average\[2\]"),
+    ],
+)
+def test_xlsx_with_missing_columns_is_rejected(tmp_path: Path, drop: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        sp.gm_types_from_xlsx(write_household(tmp_path / "m.xlsx", {}, drop))
+
+
+def test_xlsx_with_empty_factors_is_rejected(tmp_path: Path) -> None:
+    empty_months = {f"Month[2,{m}]": None for m in range(1, 13)}
+    with pytest.raises(ValueError, match="factors of distribution 2 are all empty"):
+        sp.gm_types_from_xlsx(write_household(tmp_path / "e.xlsx", empty_months))
+
+
+def test_xlsx_sets_filled_with_zeros_do_not_count_as_distributions(tmp_path: Path) -> None:
+    columns = make_examples.xlsx_columns()
+    row = make_examples.gm_xlsx_row("Example EV charger")
+    values = [0.0 if row.get(c) is None and not c.startswith("Trend") else row.get(c) for c in columns]
+    (ev,) = sp.gm_types_from_xlsx(make_examples.write_xlsx(tmp_path / "z.xlsx", [columns, values]))
+    assert len(ev.components) == 1 and not ev.is_base_load
+
+
 def test_xlsx_with_inline_strings_from_the_repo_export_is_read() -> None:
     path = HERE.parents[1] / "ev_penetration" / "results" / "ev_gm.xlsx"
     if not path.exists():
@@ -226,9 +261,21 @@ def test_base_load_moments_match_the_simulation() -> None:
 
 
 def test_base_load_and_device_add_up() -> None:
-    gms = {1: base_gm((1.0, 0.0, 0.5)), 2: flat_gm(50.0, 0.0)}
+    gms = {1: base_gm((1.0, 0.0, 0.5), (1.0, 0.0, 0.1)), 2: flat_gm(50.0, 0.0)}
     totals = sp.simulate_totals({(1, None): 4, (2, 6.0): 2}, gms, (0, 0, 0), 100, np.random.default_rng(3))
     np.testing.assert_allclose(totals, 4 * 1.0 + 2 * 3.0)
+
+
+def test_number_of_distributions_decides_the_kind_of_gm() -> None:
+    base, device = base_gm((1.0, 0.0, 0.5), (3.0, 0.0, 0.5)), flat_gm(50.0, 0.0)
+    assert base.is_base_load and not device.is_base_load
+    # the power of a base load is in the GM: a P makes no difference
+    for p_kw in (None, 11.0):
+        totals = sp.simulate_totals({(1, p_kw): 1}, {1: base}, (0, 0, 0), 1000, np.random.default_rng(1))
+        assert set(np.unique(totals)) == {1.0, 3.0}
+        assert base.connection_moments(p_kw)[0][0, 0, 0] == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="needs a P"):
+        sp.simulate_totals({(1, None): 1}, {1: device}, (0, 0, 0), 10, np.random.default_rng(1))
 
 
 def test_peak_time_and_trend() -> None:
@@ -325,15 +372,36 @@ def test_cli_no_generation_leaves_out_solar(tmp_path: Path) -> None:
         assert "Example solar panels" not in {r["gm_type"] for r in csv.DictReader(fh)}
 
 
-def test_cli_warns_about_a_device_without_p(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_ignores_p_of_a_base_load(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    text = GNF.read_text(encoding="utf-8").replace("GMTypeNumber:1 ", "GMTypeNumber:1 P:0,011 ", 1)
+    gnf = tmp_path / GNF.name  # same name: it is in the output
+    gnf.write_text(text, encoding="utf-8")
+    args = ["--gm-xlsx", *map(str, XLSX), "--runs", "1000", "--output"]
+    assert sp.main([str(GNF), *args, str(tmp_path / "a")]) == 0
+    assert capsys.readouterr().err == ""
+    assert sp.main([str(gnf), *args, str(tmp_path / "b"), "--plot-time", "2026-01-14 18:00"]) == 0
+    captured = capsys.readouterr()
+    assert "GM type 1 (Example household) is a base load" in captured.err
+    assert "base load, 2 distributions" in captured.out
+    assert (tmp_path / "a.csv").read_text() == (tmp_path / "b.csv").read_text()
+    assert (tmp_path / "a_by_gm.csv").read_text() == (tmp_path / "b_by_gm.csv").read_text()
+
+
+def test_cli_stops_on_an_incomplete_xlsx(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    broken = write_household(tmp_path / "broken.xlsx", {}, "Workday[2,")
+    assert sp.main([str(GNF), "--gm-xlsx", str(broken), str(XLSX[1]), "--output", str(tmp_path / "x")]) == 1
+    err = capsys.readouterr().err
+    assert "broken.xlsx" in err and "Workday[2,1]" in err
+    assert not (tmp_path / "x.csv").exists()
+
+
+def test_cli_stops_on_a_device_without_p(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     text = GNF.read_text(encoding="utf-8").replace("GMTypeNumber:4 P:0,0022 ", "GMTypeNumber:4 ")
     gnf = tmp_path / "no_p.gnf"
     gnf.write_text(text, encoding="utf-8")
     args = ["--gm-xlsx", *map(str, XLSX), "--output", str(tmp_path / "w"), "--runs", "100"]
-    assert sp.main([str(gnf), *args]) == 0
-    assert "GM type 4 (Example heat pump)" in capsys.readouterr().err
-    assert sp.main([str(GNF), *args]) == 0
-    assert capsys.readouterr().err == ""
+    assert sp.main([str(gnf), *args]) == 1
+    assert "4: Example heat pump" in capsys.readouterr().err
 
 
 def test_cli_stops_on_missing_gms_unless_skipped(tmp_path: Path) -> None:

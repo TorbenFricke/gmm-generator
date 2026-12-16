@@ -7,7 +7,9 @@ subnetworks, and so does a link or cable whose switch is open on one side (all o
 The GMs of all connections in a subnetwork are added up at every quarter hour of a workday and a
 weekend day in every month (2 x 12 x 96 time steps):
 
-- a GM with ``P`` on the connection is a device, a GM without ``P`` is a base load.
+- a GM with one distribution (one mu and sigma) is a device, a GM with several (up to four) is a base
+  load. A device needs a ``P`` on the connection. The power of a base load is in the GM itself, so a
+  ``P`` on its connection is ignored, with a warning.
 - base load: a mixture of up to four normal distributions. At every moment a connection is in exactly
   one of them, so it is never "off". The weights are ``day_factor[t] * month_factor[m]``, rescaled so
   that they add up to 1. Each distribution is truncated to ``[0, inf)``. Connections are independent.
@@ -16,12 +18,11 @@ weekend day in every month (2 x 12 x 96 time steps):
   ``N(mu, sigma^2)`` truncated to ``[0, P]``, using the engine's own load model
   (``grid_gmm.model.GaussianComponent``). A component with a negative average is generation (e.g.
   solar panels around their trend); the engine has no generation model, so it is left untruncated.
-  If a device has several components, they are independent.
 - the trend of a GM, ``trend_day[t] * trend_month[m]``, is added as a fixed load.
 - devices with the same GM type have that type's correlation (0: independent, 1: all on together
   with the same value, e.g. solar panels under the same sky). Different GM types are independent.
 - as in the engine's ``MonteCarloEngine``, the percentiles come from a Monte Carlo simulation: per
-  device component the number of connections that are on is ``Binomial(count, p(on))``, per base load
+  device type the number of connections that are on is ``Binomial(count, p(on))``, per base load
   the connections are divided over the distributions (multinomial), and each of them draws its load.
   The simultaneous power is the ``--percentile`` (default 99 %) of the simulated
   total, maximised over the time steps. To keep this fast, only the ``--candidates`` time steps with
@@ -31,7 +32,7 @@ weekend day in every month (2 x 12 x 96 time steps):
   average, or a negative trend), i.e. solar panels.
 
 Units: ``P`` of a GM on a connection is given in MW in the ``.gnf`` file. ``Average``, ``Deviation``
-and the trend are in % of ``P``. For a base load (a GM without ``P``) they are in kW. Results are in
+and the trend are in % of ``P``. For a base load they are in kW. Results are in
 kW. Phases, currents, cos phi and voltage drops are ignored.
 
 GM definitions are read from the ``[GM TYPE]`` section of the ``.gnf`` file and from xlsx files
@@ -40,7 +41,7 @@ definition replaces a ``.gnf`` definition with the same name, and a later xlsx f
 earlier one. The xlsx layout is the one of ``grid-gmm --save-xlsx``: a header row with ``Name``,
 ``Correlation``, ``Average[s]``, ``Deviation[s]``, ``Workday[s,i]``, ``Weekend[s,i]``,
 ``Month[s,i]``, ``TrendWorkday[i]``, ``TrendWeekend[i]`` and ``TrendMonth[i]`` (``s`` = 1..4), and
-one row per GM.
+one row per GM. The script stops if a column that a GM needs is missing from the xlsx file.
 
 Usage:
     python subnetwork_power/simultaneous_power.py NETWORK.gnf [--gm-xlsx A.xlsx [B.xlsx ...]]
@@ -206,6 +207,16 @@ class GmComponent:
         return np.clip(self.factor(), 0.0, 1.0)
 
 
+def _is_unused(comp: GmComponent) -> bool:
+    """True for a parameter set that is filled with zeros only, i.e. not a distribution."""
+    return comp.average == 0.0 and comp.deviation == 0.0 and not comp.factor().any()
+
+
+def _used_components(sets: Mapping[int, GmComponent]) -> tuple[GmComponent, ...]:
+    """The distributions of a GM by set number, without unused sets 2..4 (these decide the kind of GM)."""
+    return tuple(comp for s, comp in sorted(sets.items()) if s == 1 or not _is_unused(comp))
+
+
 @dataclass(frozen=True, eq=False)
 class GmTrend:
     """Deterministic part of a GM, in the same unit as ``Average``."""
@@ -296,6 +307,19 @@ class GmType:
     source: str = ""
 
     @property
+    def is_base_load(self) -> bool:
+        """A device has one distribution; a base load has several, with its power in the GM itself (kW)."""
+        return len(self.components) > 1
+
+    def scale_p(self, p_kw: float | None) -> float | None:
+        """The ``P`` that scales this GM: ``None`` for a base load (already in kW), required for a device."""
+        if self.is_base_load:
+            return None
+        if p_kw is None:
+            raise ValueError(f"GM {self.name!r} is a device (one distribution) and needs a P")
+        return p_kw
+
+    @property
     def is_generation(self) -> bool:
         """True if the GM can lower the load: a component with a negative average, or a negative trend."""
         negative_trend = self.trend is not None and bool((self.trend.values() < 0).any())
@@ -303,6 +327,7 @@ class GmType:
 
     def trend_kw(self, p_kw: float | None) -> np.ndarray:
         """Fixed load (kW) of one connection at every time step, shape ``TIME_SHAPE``."""
+        p_kw = self.scale_p(p_kw)
         if self.trend is None:
             return np.zeros(TIME_SHAPE)
         return self.trend.values() * (p_kw / PERCENT if p_kw is not None else 1.0)
@@ -323,12 +348,12 @@ class GmType:
         """Mean and variance (kW, kW^2) of one connection at every time step, shape ``TIME_SHAPE``."""
         mean = np.zeros(TIME_SHAPE)
         var = np.zeros(TIME_SHAPE)
-        if p_kw is None:  # base load: a mixture, so E[X^2] adds up and not the variances
+        if self.is_base_load:  # a mixture, so E[X^2] adds up and not the variances
             for comp, w in zip(self.components, self.base_weights()):
                 load = ActiveLoad.of(comp, None)
                 mean += w * load.mean()
                 var += w * (load.variance() + load.mean() ** 2)
-            return mean + self.trend_kw(None), np.clip(var - mean**2, 0.0, None)
+            return mean + self.trend_kw(p_kw), np.clip(var - mean**2, 0.0, None)
         mean += self.trend_kw(p_kw)
         for comp in self.components:
             f = comp.on_probability()
@@ -370,21 +395,20 @@ def gm_types_from_gnf(
             continue
         name = general.get("GMtype", "").strip() or f"GM type {int(number)}"
         names[int(number)] = name
-        components = []
+        sets = {}
         for s in range(1, NUM_SETS + 1):
             params = obj.first(f"GM{s}")
             average = to_float((params or {}).get("Average"))
             if average is None:
                 continue
-            components.append(
-                GmComponent(
-                    average=average,
-                    deviation=to_float(params.get("StandardDeviation")) or 0.0,  # type: ignore[union-attr]
-                    workday=_factors(obj.first(f"WorkDays{s}"), INTERVALS_PER_DAY),
-                    weekend=_factors(obj.first(f"WeekendDays{s}"), INTERVALS_PER_DAY),
-                    month=_factors(obj.first(f"Months{s}"), MONTHS_PER_YEAR),
-                )
+            sets[s] = GmComponent(
+                average=average,
+                deviation=to_float(params.get("StandardDeviation")) or 0.0,  # type: ignore[union-attr]
+                workday=_factors(obj.first(f"WorkDays{s}"), INTERVALS_PER_DAY),
+                weekend=_factors(obj.first(f"WeekendDays{s}"), INTERVALS_PER_DAY),
+                month=_factors(obj.first(f"Months{s}"), MONTHS_PER_YEAR),
             )
+        components = _used_components(sets)
         trend = None
         if obj.first("TrendWorkDays") is not None or obj.first("TrendWeekendDays") is not None:
             trend = GmTrend(
@@ -393,7 +417,7 @@ def gm_types_from_gnf(
                 month=_factors(obj.first("TrendMonths"), MONTHS_PER_YEAR),
             )
         if components or trend is not None:
-            types.append(GmType(name, tuple(components), _correlation(general.get("Correlation")), trend, source))
+            types.append(GmType(name, components, _correlation(general.get("Correlation")), trend, source))
     return names, types
 
 
@@ -482,24 +506,43 @@ class _XlsxRow:
     def has_any(self, prefix: str, length: int) -> bool:
         return any(v is not None for v in self.factors(prefix, length).values())
 
+    def _check_set(self, s: int, where: str) -> None:
+        """Raise ``ValueError`` if a column of parameter set ``s`` is missing, or its factors are all empty."""
+        blocks = {"Workday": INTERVALS_PER_DAY, "Weekend": INTERVALS_PER_DAY, "Month": MONTHS_PER_YEAR}
+        columns = [f"Deviation[{s}]"] + [f"{p}[{s},{i}]" for p, n in blocks.items() for i in range(1, n + 1)]
+        missing = [c for c in columns if _header_key(c) not in self.header]
+        if missing:
+            shown = ", ".join(missing[:3]) + (", ..." if len(missing) > 3 else "")
+            raise ValueError(f"{where}: {len(missing)} column(s) missing for distribution {s}: {shown}")
+        filled = {p: self.has_any(f"{p}[{s},", n) for p, n in blocks.items()}
+        if self.cell(f"Deviation[{s}]") is None:
+            raise ValueError(f"{where}: Deviation[{s}] is empty")
+        if not filled["Month"] or not (filled["Workday"] or filled["Weekend"]):
+            raise ValueError(f"{where}: the day or month factors of distribution {s} are all empty")
+
     def gm_type(self, source: str) -> GmType | None:
+        """The GM in this row, or ``None`` without a name. Raises ``ValueError`` if its data is incomplete."""
         name = self.cell("Name")
         if name is None:
             return None
-        components = []
+        where = f"{source}, GM {str(name).strip()!r}"
+        sets = {}
         for s in range(1, NUM_SETS + 1):
             average = to_float(self.cell(f"Average[{s}]"))
-            if average is None:
-                continue
-            components.append(
-                GmComponent(
-                    average=average,
-                    deviation=to_float(self.cell(f"Deviation[{s}]")) or 0.0,
-                    workday=_factors(self.factors(f"Workday[{s},", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
-                    weekend=_factors(self.factors(f"Weekend[{s},", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
-                    month=_factors(self.factors(f"Month[{s},", MONTHS_PER_YEAR), MONTHS_PER_YEAR),
-                )
+            comp = GmComponent(
+                average=average or 0.0,
+                deviation=to_float(self.cell(f"Deviation[{s}]")) or 0.0,
+                workday=_factors(self.factors(f"Workday[{s},", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
+                weekend=_factors(self.factors(f"Weekend[{s},", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
+                month=_factors(self.factors(f"Month[{s},", MONTHS_PER_YEAR), MONTHS_PER_YEAR),
             )
+            if average is None:
+                if not _is_unused(comp):
+                    raise ValueError(f"{where}: distribution {s} has a deviation or factors, but no Average[{s}]")
+                continue
+            if s == 1 or not _is_unused(comp):
+                self._check_set(s, where)
+            sets[s] = comp
         trend = None
         if self.has_any("TrendWorkday[", INTERVALS_PER_DAY) or self.has_any("TrendWeekend[", INTERVALS_PER_DAY):
             trend = GmTrend(
@@ -507,11 +550,15 @@ class _XlsxRow:
                 weekend=_factors(self.factors("TrendWeekend[", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
                 month=_factors(self.factors("TrendMonth[", MONTHS_PER_YEAR), MONTHS_PER_YEAR),
             )
-        return GmType(str(name).strip(), tuple(components), _correlation(self.cell("Correlation")), trend, source)
+        return GmType(str(name).strip(), _used_components(sets), _correlation(self.cell("Correlation")), trend, source)
 
 
 def gm_types_from_xlsx(path: str | Path) -> list[GmType]:
-    """GM types in an xlsx file: one row per GM under a header row that has a ``Name`` column."""
+    """GM types in an xlsx file: one row per GM under a header row that has a ``Name`` column.
+
+    Rows with a name but no GM data are skipped. Raises ``ValueError`` if a GM is incomplete, because a
+    distribution that is silently left out gives a wrong load.
+    """
     types = []
     for _sheet, rows in read_xlsx_rows(path):
         rows = [r for r in rows if any(str(v).strip() for v in r.values())]
@@ -522,7 +569,7 @@ def gm_types_from_xlsx(path: str | Path) -> list[GmType]:
             continue
         for values in rows[1:]:
             gm = _XlsxRow(header, values).gm_type(str(path))
-            if gm is not None:
+            if gm is not None and (gm.components or gm.trend is not None):
                 types.append(gm)
     return types
 
@@ -744,7 +791,7 @@ def normal_approximation(
             mean, var = gm.connection_moments(p_kw)
             group_means[(number, p_kw)] = count * mean
             mean_total += count * mean
-            if p_kw is None:  # base loads are independent
+            if gm.is_base_load:  # independent connections
                 var_total += count * var
                 continue
             sum_var += count * var
@@ -764,10 +811,10 @@ def simulate_totals(
 ) -> np.ndarray:
     """Monte Carlo total power (kW) of the connections at one time step: ``runs`` values.
 
-    Base loads (GMs without P): every connection is in exactly one of the distributions, so the
+    Base loads (GMs with several distributions): every connection is in exactly one of the distributions, so the
     connections are divided over them with a multinomial draw; each draws its load independently.
 
-    Devices, as in the engine's ``MonteCarloEngine.simulate_total_power``: per GM component the number
+    Devices, as in the engine's ``MonteCarloEngine.simulate_total_power``: the number
     of connections that are on is ``Binomial(count, p(on))``, and each of them draws its load
     independently. For a GM type with correlation ``rho > 0`` the connections share part of their
     randomness (a Gaussian copula with correlation ``rho`` for on/off and for the load; with
@@ -786,14 +833,13 @@ def simulate_totals(
         rho = gm.correlation
         for p_kw, count in uses:
             total += count * float(gm.trend_kw(p_kw)[index])
-            if p_kw is None:
+            if gm.is_base_load:
                 weights = gm.base_weights()[(slice(None), *index)]
                 if weights.sum() > 0:
                     per_component = rng.multinomial(count, weights, size=runs)
                     for k, comp in enumerate(gm.components):
                         add_draws(ActiveLoad.of(comp, None), per_component[:, k])
-        uses = [(p_kw, count) for p_kw, count in uses if p_kw is not None]
-        if not uses:
+        if gm.is_base_load:
             continue
         for comp in gm.components:
             f = float(comp.on_probability()[index])
@@ -861,6 +907,20 @@ def simultaneous_power(
 
 
 # --- command line ------------------------------------------------------------------------------
+
+
+def _ignore_base_load_p(subnetworks: Iterable[Subnetwork], gm_types: Mapping[int, GmType]) -> list[int]:
+    """Drop ``P`` from the base loads in ``gm_counts``; returns the GM type numbers that had one."""
+    changed = set()
+    for sub in subnetworks:
+        counts: Counter = Counter()
+        for (number, p_kw), count in sub.gm_counts.items():
+            if p_kw is not None and number in gm_types and gm_types[number].is_base_load:
+                changed.add(number)
+                p_kw = None
+            counts[(number, p_kw)] += count
+        sub.gm_counts = counts
+    return sorted(changed)
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -939,7 +999,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     sections = read_gnf(args.gnf)
     type_names, gnf_types = gm_types_from_gnf(sections, source=args.gnf.name)
-    library = build_gm_library([] if args.no_gnf_gms else gnf_types, args.gm_xlsx)
+    try:
+        library = build_gm_library([] if args.no_gnf_gms else gnf_types, args.gm_xlsx)
+    except ValueError as error:
+        print(
+            f"Incomplete GM definition in {error}\n"
+            "Expected columns: Name, Average[s], Deviation[s], Workday[s,1..96], Weekend[s,1..96], Month[s,1..12].",
+            file=sys.stderr,
+        )
+        return 1
     subnetworks = find_subnetworks(sections)
 
     used = sorted({number for sub in subnetworks for number, _p in sub.gm_counts})
@@ -967,18 +1035,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  {number:>3}  {gm.name}")
         gm_types = {number: gm for number, gm in gm_types.items() if number not in generation}
 
-    without_p = {number for sub in subnetworks for number, p_kw in sub.gm_counts if p_kw is None}
-    for number in sorted(without_p & set(gm_types)):
-        if len(gm_types[number].components) == 1:
-            print(
-                f"Warning: GM type {number} ({gm_types[number].name}) has one distribution and no P on a connection. "
-                "It is treated as a base load in kW that is always on; if it is a device, its P is missing.",
-                file=sys.stderr,
-            )
+    for number in _ignore_base_load_p(subnetworks, gm_types):
+        print(
+            f"Warning: GM type {number} ({gm_types[number].name}) is a base load in kW; "
+            "the P on its connections is ignored.",
+            file=sys.stderr,
+        )
+    without_p: Counter = Counter()
+    for sub in subnetworks:
+        for (number, p_kw), count in sub.gm_counts.items():
+            if p_kw is None and number in gm_types and not gm_types[number].is_base_load:
+                without_p[number] += count
+    if without_p:
+        print("Device GM(s), with one distribution, but without a P on the connection:", file=sys.stderr)
+        for number, count in sorted(without_p.items()):
+            print(f"  {number}: {gm_types[number].name} ({count} connections)", file=sys.stderr)
+        print("Add the P in the .gnf file. A base load has more than one distribution.", file=sys.stderr)
+        return 1
 
     print("GM definitions used:")
     for number, gm in gm_types.items():
-        print(f"  {number:>3}  {gm.name}  ({gm.source})")
+        kind = f"base load, {len(gm.components)} distributions" if gm.is_base_load else "device"
+        print(f"  {number:>3}  {gm.name}  ({kind}; {gm.source})")
 
     summary_rows = []
     gm_rows = []

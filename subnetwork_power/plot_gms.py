@@ -1,14 +1,13 @@
 """Plot the power distribution of every GM in a network at one time stamp.
 
-A base load (a GM without P) is a mixture: the connection is always in exactly one of the
+A base load (a GM with several distributions) is a mixture: the connection is always in exactly one of the
 distributions, so the line is their weighted sum and the area under it is 1.
 
-For one connection with a device, every GM component is on with probability ``p(on)`` (day factor x month factor
+For one connection with a device, the device is on with probability ``p(on)`` (day factor x month factor
 at that time) and then draws its load from the same truncated normal distribution as the calculation
 and the engine (:class:`simultaneous_power.ActiveLoad`: a load is limited to ``[0, P]``); the trend is
-added as a constant. The components are independent, so the distribution of the connection's power
-is the convolution of the per-component distributions; it is computed numerically on a fine grid.
-The combination "all components off" is a point mass at the trend value (0 kW without a trend).
+added as a constant. The distribution is computed numerically on a fine grid.
+"Off" is a point mass at the trend value (0 kW without a trend).
 
 All GMs (type and P) used in the network are overlaid in one plot of one connection: power on the x
 axis, the chance per power bin on the y axis, with the same bins for every GM. The area under each
@@ -65,7 +64,7 @@ def load_range(load: ActiveLoad) -> tuple[float, float]:
 def connection_range(gm: GmType, p_kw: float | None, step: TimeStep) -> tuple[float, float]:
     """Range (kW) of the power of one connection at ``step``, including 0 kW (a device that is off)."""
     offset = float(gm.trend_kw(p_kw)[_index(step)])
-    if p_kw is None:
+    if gm.is_base_load:
         ranges = [load_range(ActiveLoad.of(comp, None)) for comp in gm.components]
         return (
             offset + min([lo for lo, _hi in ranges] + [0.0]),
@@ -141,7 +140,7 @@ def _base_load_distribution(gm: GmType, step: TimeStep, dx: float) -> GridDistri
 
 def connection_distribution(gm: GmType, p_kw: float | None, step: TimeStep, dx: float) -> GridDistribution:
     """Distribution of the power of one connection at ``step`` on a grid with spacing ``dx`` (kW)."""
-    if p_kw is None:
+    if gm.is_base_load:
         return _base_load_distribution(gm, step, dx)
     index = _index(step)
     offset = float(gm.trend_kw(p_kw)[index])
@@ -203,8 +202,8 @@ def plot_gm_distributions(
         chance = binned[key]
         dist = distributions[key]
         color = colors(i % colors.N)
-        p_text = f", P = {p_kw:g} kW" if p_kw is not None else ""
-        if p_kw is None:
+        p_text = f", P = {p_kw:g} kW" if not gms[key].is_base_load else ""
+        if gms[key].is_base_load:
             shares = gms[key].base_weights()[(slice(None), *_index(step))]
             detail = "base load, weights " + (" / ".join(f"{w:.1%}" for w in shares) or "-")
         else:
