@@ -7,18 +7,23 @@ subnetworks, and so does a link or cable whose switch is open on one side (all o
 The GMs of all connections in a subnetwork are added up at every quarter hour of a workday and a
 weekend day in every month (2 x 12 x 96 time steps):
 
-- as in the engine (``grid_gmm``), a GM component is *on* with probability
+- a GM with ``P`` on the connection is a device, a GM without ``P`` is a base load.
+- base load: a mixture of up to four normal distributions. At every moment a connection is in exactly
+  one of them, so it is never "off". The weights are ``day_factor[t] * month_factor[m]``, rescaled so
+  that they add up to 1. Each distribution is truncated to ``[0, inf)``. Connections are independent.
+- device: as in the engine (``grid_gmm``), a GM component is *on* with probability
   ``p(on) = clip(day_factor[t] * month_factor[m], 0, 1)`` and then draws its load from
   ``N(mu, sigma^2)`` truncated to ``[0, P]``, using the engine's own load model
-  (``grid_gmm.model.GaussianComponent``). A GM without ``P`` is truncated to ``[0, inf)``. A component
-  with a negative average is generation (e.g. solar panels around their trend); the engine has no
-  generation model, so it is left untruncated. The (up to four) components of one GM are independent.
+  (``grid_gmm.model.GaussianComponent``). A component with a negative average is generation (e.g.
+  solar panels around their trend); the engine has no generation model, so it is left untruncated.
+  If a device has several components, they are independent.
 - the trend of a GM, ``trend_day[t] * trend_month[m]``, is added as a fixed load.
-- connections with the same GM type have that type's correlation (0: independent, 1: all on together
+- devices with the same GM type have that type's correlation (0: independent, 1: all on together
   with the same value, e.g. solar panels under the same sky). Different GM types are independent.
 - as in the engine's ``MonteCarloEngine``, the percentiles come from a Monte Carlo simulation: per
-  component the number of connections that are on is ``Binomial(count, p(on))`` and each of them
-  draws its load. The simultaneous power is the ``--percentile`` (default 99 %) of the simulated
+  device component the number of connections that are on is ``Binomial(count, p(on))``, per base load
+  the connections are divided over the distributions (multinomial), and each of them draws its load.
+  The simultaneous power is the ``--percentile`` (default 99 %) of the simulated
   total, maximised over the time steps. To keep this fast, only the ``--candidates`` time steps with
   the highest load in a normal approximation are simulated. The largest feed-in is the lowest value
   of the opposite percentile (1 %), found the same way.
@@ -26,8 +31,8 @@ weekend day in every month (2 x 12 x 96 time steps):
   average, or a negative trend), i.e. solar panels.
 
 Units: ``P`` of a GM on a connection is given in MW in the ``.gnf`` file. ``Average``, ``Deviation``
-and the trend are in % of ``P``. For a GM without ``P`` (e.g. a standard household load) they are in
-kW. Results are in kW. Phases, currents, cos phi and voltage drops are ignored.
+and the trend are in % of ``P``. For a base load (a GM without ``P``) they are in kW. Results are in
+kW. Phases, currents, cos phi and voltage drops are ignored.
 
 GM definitions are read from the ``[GM TYPE]`` section of the ``.gnf`` file and from xlsx files
 (``--gm-xlsx``, any number), matched by name (case and surrounding spaces ignored). An xlsx
@@ -192,8 +197,13 @@ class GmComponent:
     weekend: np.ndarray
     month: np.ndarray
 
+    def factor(self) -> np.ndarray:
+        """Day factor x month factor at every time step, shape ``TIME_SHAPE``."""
+        return _day_month(np.stack([self.workday, self.weekend]), self.month)
+
     def on_probability(self) -> np.ndarray:
-        return np.clip(_day_month(np.stack([self.workday, self.weekend]), self.month), 0.0, 1.0)
+        """P(on) of a device component at every time step."""
+        return np.clip(self.factor(), 0.0, 1.0)
 
 
 @dataclass(frozen=True, eq=False)
@@ -297,10 +307,29 @@ class GmType:
             return np.zeros(TIME_SHAPE)
         return self.trend.values() * (p_kw / PERCENT if p_kw is not None else 1.0)
 
+    def base_weights(self) -> np.ndarray:
+        """Weights of the distributions of a base load, shape ``(components, *TIME_SHAPE)``.
+
+        Day factor x month factor, rescaled so that they add up to 1 at every time step (all 0 where
+        every factor is 0: the GM then has no load).
+        """
+        if not self.components:
+            return np.zeros((0, *TIME_SHAPE))
+        raw = np.clip(np.stack([c.factor() for c in self.components]), 0.0, None)
+        total = raw.sum(axis=0)
+        return np.divide(raw, total, out=np.zeros_like(raw), where=total > 0)
+
     def connection_moments(self, p_kw: float | None) -> tuple[np.ndarray, np.ndarray]:
         """Mean and variance (kW, kW^2) of one connection at every time step, shape ``TIME_SHAPE``."""
-        mean = self.trend_kw(p_kw).copy()
+        mean = np.zeros(TIME_SHAPE)
         var = np.zeros(TIME_SHAPE)
+        if p_kw is None:  # base load: a mixture, so E[X^2] adds up and not the variances
+            for comp, w in zip(self.components, self.base_weights()):
+                load = ActiveLoad.of(comp, None)
+                mean += w * load.mean()
+                var += w * (load.variance() + load.mean() ** 2)
+            return mean + self.trend_kw(None), np.clip(var - mean**2, 0.0, None)
+        mean += self.trend_kw(p_kw)
         for comp in self.components:
             f = comp.on_probability()
             load = ActiveLoad.of(comp, p_kw)
@@ -715,6 +744,9 @@ def normal_approximation(
             mean, var = gm.connection_moments(p_kw)
             group_means[(number, p_kw)] = count * mean
             mean_total += count * mean
+            if p_kw is None:  # base loads are independent
+                var_total += count * var
+                continue
             sum_var += count * var
             sum_sd += count * np.sqrt(var)
         # Var(sum) = sum_i v_i + rho * sum_{i != j} s_i s_j
@@ -732,19 +764,37 @@ def simulate_totals(
 ) -> np.ndarray:
     """Monte Carlo total power (kW) of the connections at one time step: ``runs`` values.
 
-    As in the engine's ``MonteCarloEngine.simulate_total_power``: per GM component the number of
-    connections that are on is ``Binomial(count, p(on))``, and each of them draws its load
+    Base loads (GMs without P): every connection is in exactly one of the distributions, so the
+    connections are divided over them with a multinomial draw; each draws its load independently.
+
+    Devices, as in the engine's ``MonteCarloEngine.simulate_total_power``: per GM component the number
+    of connections that are on is ``Binomial(count, p(on))``, and each of them draws its load
     independently. For a GM type with correlation ``rho > 0`` the connections share part of their
     randomness (a Gaussian copula with correlation ``rho`` for on/off and for the load; with
     ``rho = 1`` they are all on together and draw the same quantile of their load). Trends are fixed.
     """
     total = np.zeros(runs)
     run_ids = np.arange(runs)
+
+    def add_draws(load: ActiveLoad, active: np.ndarray) -> None:
+        """Add ``active[run]`` independent draws of ``load`` to every run."""
+        draws = load.ppf(rng.random(int(active.sum())))
+        np.add(total, np.bincount(np.repeat(run_ids, active), weights=draws, minlength=runs), out=total)
+
     for number, uses in _by_number(gm_counts).items():
         gm = gm_types[number]
         rho = gm.correlation
         for p_kw, count in uses:
             total += count * float(gm.trend_kw(p_kw)[index])
+            if p_kw is None:
+                weights = gm.base_weights()[(slice(None), *index)]
+                if weights.sum() > 0:
+                    per_component = rng.multinomial(count, weights, size=runs)
+                    for k, comp in enumerate(gm.components):
+                        add_draws(ActiveLoad.of(comp, None), per_component[:, k])
+        uses = [(p_kw, count) for p_kw, count in uses if p_kw is not None]
+        if not uses:
+            continue
         for comp in gm.components:
             f = float(comp.on_probability()[index])
             if f <= 0.0:
@@ -754,9 +804,7 @@ def simulate_totals(
             for p_kw, count in uses:
                 load = ActiveLoad.of(comp, p_kw)
                 if shared_on is None or shared_load is None:
-                    active = rng.binomial(count, f, size=runs)
-                    draws = load.ppf(rng.random(int(active.sum())))
-                    total += np.bincount(np.repeat(run_ids, active), weights=draws, minlength=runs)
+                    add_draws(load, rng.binomial(count, f, size=runs))
                 elif rho >= 1.0:
                     total += count * (ndtr(shared_on) < f) * load.ppf(ndtr(shared_load))
                 else:
@@ -918,6 +966,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             for number, gm in generation.items():
                 print(f"  {number:>3}  {gm.name}")
         gm_types = {number: gm for number, gm in gm_types.items() if number not in generation}
+
+    without_p = {number for sub in subnetworks for number, p_kw in sub.gm_counts if p_kw is None}
+    for number in sorted(without_p & set(gm_types)):
+        if len(gm_types[number].components) == 1:
+            print(
+                f"Warning: GM type {number} ({gm_types[number].name}) has one distribution and no P on a connection. "
+                "It is treated as a base load in kW that is always on; if it is a device, its P is missing.",
+                file=sys.stderr,
+            )
 
     print("GM definitions used:")
     for number, gm in gm_types.items():

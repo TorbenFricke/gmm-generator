@@ -1,6 +1,9 @@
 """Plot the power distribution of every GM in a network at one time stamp.
 
-For one connection, every GM component is on with probability ``p(on)`` (day factor x month factor
+A base load (a GM without P) is a mixture: the connection is always in exactly one of the
+distributions, so the line is their weighted sum and the area under it is 1.
+
+For one connection with a device, every GM component is on with probability ``p(on)`` (day factor x month factor
 at that time) and then draws its load from the same truncated normal distribution as the calculation
 and the engine (:class:`simultaneous_power.ActiveLoad`: a load is limited to ``[0, P]``); the trend is
 added as a constant. The components are independent, so the distribution of the connection's power
@@ -10,7 +13,7 @@ The combination "all components off" is a point mass at the trend value (0 kW wi
 All GMs (type and P) used in the network are overlaid in one plot of one connection: power on the x
 axis, the chance per power bin on the y axis, with the same bins for every GM. The area under each
 line is the chance that the GM is on at that moment (P(on) per component is in the legend); the
-chance that it is completely off is marked with a triangle on top of the plot.
+chance that a device is completely off is marked with a triangle on top of the plot.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ def _index(step: TimeStep) -> tuple[int, int, int]:
 
 
 def on_probabilities(gm: GmType, step: TimeStep) -> list[float]:
-    """P(on) of every component of ``gm`` at ``step``: clip(day factor x month factor, 0, 1)."""
+    """P(on) of every component of a device at ``step``: clip(day factor x month factor, 0, 1)."""
     return [float(c.on_probability()[_index(step)]) for c in gm.components]
 
 
@@ -60,8 +63,14 @@ def load_range(load: ActiveLoad) -> tuple[float, float]:
 
 
 def connection_range(gm: GmType, p_kw: float | None, step: TimeStep) -> tuple[float, float]:
-    """Range (kW) of the power of one connection at ``step``, including "all off"."""
+    """Range (kW) of the power of one connection at ``step``, including 0 kW (a device that is off)."""
     offset = float(gm.trend_kw(p_kw)[_index(step)])
+    if p_kw is None:
+        ranges = [load_range(ActiveLoad.of(comp, None)) for comp in gm.components]
+        return (
+            offset + min([lo for lo, _hi in ranges] + [0.0]),
+            offset + max([hi for _lo, hi in ranges] + [0.0]),
+        )
     low = high = offset
     for comp in gm.components:
         lo, hi = load_range(ActiveLoad.of(comp, p_kw))
@@ -100,24 +109,47 @@ class GridDistribution:
         return np.diff(np.interp(edges, knots, cumulative))
 
 
+def _load_pmf(load: ActiveLoad, dx: float) -> tuple[int, np.ndarray]:
+    """Grid index of the first point and the chance per grid point of a load; the grid includes 0 kW."""
+    lo, hi = load_range(load)
+    k_lo, k_hi = min(math.floor(lo / dx), 0), max(math.ceil(hi / dx), 0)
+    k = np.arange(k_lo, k_hi + 1)
+    if load.deterministic:
+        return k_lo, np.where(k == int(round(load.mean() / dx)), 1.0, 0.0)
+    # chance of [(k - 1/2) dx, (k + 1/2) dx) for every grid point k
+    pmf = np.diff(load.cdf(np.append(k - 0.5, k_hi + 0.5) * dx))
+    pmf[0] += float(load.cdf(np.array([(k_lo - 0.5) * dx]))[0])
+    pmf[-1] += 1.0 - float(load.cdf(np.array([(k_hi + 0.5) * dx]))[0])
+    return k_lo, pmf
+
+
+def _base_load_distribution(gm: GmType, step: TimeStep, dx: float) -> GridDistribution:
+    """Weighted sum of the distributions of a base load; it has no "off" state."""
+    index = _index(step)
+    offset = float(gm.trend_kw(None)[index])
+    weights = gm.base_weights()[(slice(None), *index)]
+    if weights.sum() <= 0:  # no load at this moment
+        return GridDistribution(np.array([offset]), np.array([1.0]), offset, 1.0)
+    pmfs = [_load_pmf(ActiveLoad.of(comp, None), dx) for comp in gm.components]
+    first = min(k_lo for k_lo, _pmf in pmfs)
+    chance = np.zeros(max(k_lo + len(pmf) for k_lo, pmf in pmfs) - first)
+    for w, (k_lo, pmf) in zip(weights, pmfs):
+        chance[k_lo - first : k_lo - first + len(pmf)] += w * pmf
+    power = (int(round(offset / dx)) + first + np.arange(len(chance))) * dx
+    return GridDistribution(power, chance, offset, 0.0)
+
+
 def connection_distribution(gm: GmType, p_kw: float | None, step: TimeStep, dx: float) -> GridDistribution:
     """Distribution of the power of one connection at ``step`` on a grid with spacing ``dx`` (kW)."""
+    if p_kw is None:
+        return _base_load_distribution(gm, step, dx)
     index = _index(step)
     offset = float(gm.trend_kw(p_kw)[index])
     origin = int(round(offset / dx))  # grid index of the first point
     chance = np.array([1.0])
     off_chance = 1.0
     for comp, f in zip(gm.components, on_probabilities(gm, step)):
-        load = ActiveLoad.of(comp, p_kw)
-        lo, hi = load_range(load)
-        k_lo, k_hi = min(math.floor(lo / dx), 0), max(math.ceil(hi / dx), 0)
-        k = np.arange(k_lo, k_hi + 1)
-        if load.deterministic:
-            pmf = np.where(k == int(round(load.mean() / dx)), 1.0, 0.0)
-        else:  # chance of [(k - 1/2) dx, (k + 1/2) dx) for every grid point k
-            pmf = np.diff(load.cdf(np.append(k - 0.5, k_hi + 0.5) * dx))
-            pmf[0] += float(load.cdf(np.array([(k_lo - 0.5) * dx]))[0])
-            pmf[-1] += 1.0 - float(load.cdf(np.array([(k_hi + 0.5) * dx]))[0])
+        k_lo, pmf = _load_pmf(ActiveLoad.of(comp, p_kw), dx)
         component = f * pmf
         component[-k_lo] += 1.0 - f  # off: 0 kW
         chance = np.convolve(chance, component)
@@ -136,8 +168,9 @@ def plot_gm_distributions(
     click a legend entry to hide or show that GM). The call returns when the window is closed.
 
     Every GM is a line with the chance per power bin; all GMs share the same bins, so the lines can be
-    compared directly. Each line includes P(on) at ``step``: the area under it is the chance that the
-    GM is on. P(on) of every component is given in the legend. The rest, the chance that the GM is
+    compared directly. For a base load the legend gives the weight of each distribution and the area
+    under the line is 1. For a device the line includes P(on) at ``step`` (in the legend): the area
+    under it is the chance that the device is on. The rest, the chance that the device is
     completely off (a point mass at 0 kW or at the trend value), is marked with a triangle on top of
     the plot; the y axis is scaled to the lines, so these large chances do not flatten them.
     """
@@ -171,9 +204,13 @@ def plot_gm_distributions(
         dist = distributions[key]
         color = colors(i % colors.N)
         p_text = f", P = {p_kw:g} kW" if p_kw is not None else ""
-        p_on = " / ".join(f"{p:.1%}" for p in on_probabilities(gms[key], step)) or "-"
-        off_text = f", off at {dist.off_kw:.2f} kW" if abs(dist.off_kw) > 1e-9 else ""
-        label = f"{number}: {gms[key].name}{p_text}  (P(on) {p_on}{off_text})"
+        if p_kw is None:
+            shares = gms[key].base_weights()[(slice(None), *_index(step))]
+            detail = "base load, weights " + (" / ".join(f"{w:.1%}" for w in shares) or "-")
+        else:
+            detail = "P(on) " + (" / ".join(f"{p:.1%}" for p in on_probabilities(gms[key], step)) or "-")
+            detail += f", off at {dist.off_kw:.2f} kW" if abs(dist.off_kw) > 1e-9 else ""
+        label = f"{number}: {gms[key].name}{p_text}  ({detail})"
         (line,) = ax.plot(centers, chance, color=color, linewidth=1.6, label=label)
         artists[label] = [line, ax.fill_between(centers, chance, color=color, alpha=FILL_ALPHA, linewidth=0)]
         if dist.off_chance > 0:
@@ -187,8 +224,8 @@ def plot_gm_distributions(
     ax.grid(alpha=0.3)
     legend = ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
     ax.annotate(
-        "Area under each line = P(on) at this moment (for several components: chance that any is on).\n"
-        "▼ = power while completely off (0 kW, or the trend value); its chance is 1 − that area.",
+        "Area under each line = P(on) at this moment; for a base load it is 1 (never off).\n"
+        "▼ = power while a device is off (0 kW, or the trend value); its chance is 1 − that area.",
         (0.0, -0.13),
         xycoords="axes fraction",
         va="top",

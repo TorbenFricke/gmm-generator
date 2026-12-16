@@ -173,7 +173,7 @@ def test_normal_approximation_formulas() -> None:
         _m, upper, _l, _g = sp.normal_approximation({(1, 10.0): 4}, {1: flat_gm(50.0, 10.0, correlation=correlation)})
         assert upper.max() == pytest.approx(20.0 + Z99 * sd, rel=1e-5)
     # on half of the time, no spread: variance f (1 - f) mu^2
-    _m, upper, _l, _g = sp.normal_approximation({(1, None): 1}, {1: flat_gm(2.0, 0.0, f=0.5)})
+    _m, upper, _l, _g = sp.normal_approximation({(1, 2.0): 1}, {1: flat_gm(100.0, 0.0, f=0.5)})
     assert upper.max() == pytest.approx(1.0 + Z99)
 
 
@@ -185,9 +185,50 @@ def test_simulated_percentile_with_correlation(correlation: float, expected: flo
 
 def test_simulated_percentile_of_an_on_off_load_is_the_load() -> None:
     # on half of the time: the 99th percentile is the full load, not mean + z sigma
-    result = sp.simultaneous_power({(1, None): 1}, {1: flat_gm(2.0, 0.0, f=0.5)}, candidates=1)
+    result = sp.simultaneous_power({(1, 2.0): 1}, {1: flat_gm(100.0, 0.0, f=0.5)}, candidates=1)
     assert result.peak_kw == pytest.approx(2.0)
     assert result.peak_mean_kw == pytest.approx(1.0)
+
+
+def base_gm(*components: tuple[float, float, float], correlation: float = 0.0) -> sp.GmType:
+    """Base load with constant factors; components are (average kW, deviation kW, factor)."""
+    flat = [sp.GmComponent(a, d, np.full(96, f), np.full(96, f), np.ones(12)) for a, d, f in components]
+    return sp.GmType("base", tuple(flat), correlation)
+
+
+def test_base_load_weights_add_up_to_one() -> None:
+    # factors that add up to 1.5 (some above 1) and to 0.5 are both rescaled
+    high = base_gm((1.0, 0.1, 1.2), (3.0, 0.1, 0.3)).base_weights()
+    low = base_gm((1.0, 0.1, 0.4), (3.0, 0.1, 0.1)).base_weights()
+    np.testing.assert_allclose(high[:, 0, 0, 0], [0.8, 0.2])
+    np.testing.assert_allclose(low, high)
+    assert np.all(base_gm((1.0, 0.1, 0.0)).base_weights() == 0.0)
+
+
+def test_base_load_connection_is_in_exactly_one_distribution() -> None:
+    # 1 kW (80 %) or 3 kW (20 %): never 0 kW (off) and never 4 kW (both)
+    gm = base_gm((1.0, 0.0, 0.8), (3.0, 0.0, 0.2))
+    totals = sp.simulate_totals({(1, None): 1}, {1: gm}, (0, 0, 0), 50_000, np.random.default_rng(1))
+    assert set(np.unique(totals)) == {1.0, 3.0}
+    assert (totals == 3.0).mean() == pytest.approx(0.2, abs=0.01)
+
+
+def test_base_load_moments_match_the_simulation() -> None:
+    # the wide distribution is cut off at 0 kW; a correlation is ignored
+    gm = base_gm((0.3, 0.1, 0.5), (0.8, 0.3, 0.7), (2.0, 1.8, 0.2), correlation=1.0)
+    mean, var = gm.connection_moments(None)
+    totals = sp.simulate_totals({(1, None): 20}, {1: gm}, (1, 6, 40), 200_000, np.random.default_rng(2))
+    assert totals.min() > 0.0
+    assert totals.mean() == pytest.approx(20 * mean[1, 6, 40], rel=0.005)
+    assert totals.var() == pytest.approx(20 * var[1, 6, 40], rel=0.02)
+    _mean, upper, _lower, _groups = sp.normal_approximation({(1, None): 20}, {1: gm})
+    assert upper[1, 6, 40] == pytest.approx(20 * mean[1, 6, 40] + Z99 * np.sqrt(20 * var[1, 6, 40]))
+
+
+def test_base_load_and_device_add_up() -> None:
+    gms = {1: base_gm((1.0, 0.0, 0.5)), 2: flat_gm(50.0, 0.0)}
+    totals = sp.simulate_totals({(1, None): 4, (2, 6.0): 2}, gms, (0, 0, 0), 100, np.random.default_rng(3))
+    np.testing.assert_allclose(totals, 4 * 1.0 + 2 * 3.0)
 
 
 def test_peak_time_and_trend() -> None:
@@ -227,12 +268,22 @@ def test_plotted_distribution_matches_the_calculation() -> None:
     assert dist.chance.sum() == pytest.approx(1.0)
     assert (dist.power_kw * dist.chance).sum() == pytest.approx(mean[0, 0, 76], abs=dx)
     assert ((dist.power_kw - mean[0, 0, 76]) ** 2 * dist.chance).sum() == pytest.approx(var[0, 0, 76], rel=0.01)
-    p_on = plot_gms.on_probabilities(household, step)
-    assert dist.off_chance == pytest.approx(np.prod([1 - p for p in p_on]))
-    assert p_on[0] == pytest.approx(household.components[0].on_probability()[0, 0, 76])
-    assert dist.continuous().sum() == pytest.approx(1.0 - dist.off_chance)
+    assert dist.off_chance == 0.0  # a base load is never off
+    assert dist.continuous().sum() == pytest.approx(1.0)
     edges = np.linspace(-0.3, 9.1, 97)  # not aligned with the grid
     assert dist.binned(edges).sum() == pytest.approx(1.0 - dist.off_chance, abs=1e-6)
+
+
+def test_plotted_device_distribution_matches_the_calculation() -> None:
+    ev = sp.gm_types_from_xlsx(XLSX[1])[0]
+    step = sp.TimeStep("workday", 1, 76)
+    dist = plot_gms.connection_distribution(ev, 7.4, step, 0.002)
+    mean, _var = ev.connection_moments(7.4)
+    assert (dist.power_kw * dist.chance).sum() == pytest.approx(mean[0, 0, 76], abs=0.002)
+    (p_on,) = plot_gms.on_probabilities(ev, step)
+    assert p_on == pytest.approx(ev.components[0].on_probability()[0, 0, 76])
+    assert dist.off_chance == pytest.approx(1 - p_on)
+    assert dist.continuous().sum() == pytest.approx(p_on)
 
 
 def test_binning_has_no_jitter() -> None:
@@ -272,6 +323,17 @@ def test_cli_no_generation_leaves_out_solar(tmp_path: Path) -> None:
     assert all(float(r["p1_kw"]) >= 0 for r in rows)
     with open(tmp_path / "r_by_gm.csv", newline="") as fh:
         assert "Example solar panels" not in {r["gm_type"] for r in csv.DictReader(fh)}
+
+
+def test_cli_warns_about_a_device_without_p(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    text = GNF.read_text(encoding="utf-8").replace("GMTypeNumber:4 P:0,0022 ", "GMTypeNumber:4 ")
+    gnf = tmp_path / "no_p.gnf"
+    gnf.write_text(text, encoding="utf-8")
+    args = ["--gm-xlsx", *map(str, XLSX), "--output", str(tmp_path / "w"), "--runs", "100"]
+    assert sp.main([str(gnf), *args]) == 0
+    assert "GM type 4 (Example heat pump)" in capsys.readouterr().err
+    assert sp.main([str(GNF), *args]) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_cli_stops_on_missing_gms_unless_skipped(tmp_path: Path) -> None:
