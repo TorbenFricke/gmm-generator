@@ -11,12 +11,15 @@ connection::
         "Example home 3": []
     }
 
-- ``name`` is the name of a GM type in the ``[GM TYPE]`` section of the network file (case and
-  surrounding spaces ignored); it gives the GM type number and the ``Cos`` of the connection.
+- ``name`` is the name of a GM type (case and surrounding spaces ignored). If the ``[GM TYPE]``
+  section of the network has it, that type number and definition are used. Otherwise it must be in
+  one of the xlsx files (``--gm-xlsx``); it is then added to the end of the ``[GM TYPE]`` section with
+  the next free type number. The ``Cos`` of the connection is the type's ``CosPhi`` (1 if not given).
 - ``pmax`` is the peak power of a device in kW. It is written as ``P`` in MW. A base load has its
-  power in the GM itself and gets no ``pmax``. A GM type with one distribution in the network file
-  is a device and needs ``pmax``; one with several distributions is a base load and may not have one.
-  A type that is only named in the file (its definition comes from elsewhere) is not checked.
+  power in the GM itself and gets no ``pmax``. A GM type with one distribution is a device and needs
+  ``pmax``; one with several distributions is a base load and may not have one. The definition in
+  the xlsx files decides this, else the one in the network file; a type without any definition is
+  not checked.
 - An empty list removes all GMs of the connection.
 
 Every connection with a matching name gets exactly the listed GMs, in that order, in place of its
@@ -24,7 +27,8 @@ old ``#GM`` lines. All other lines of the file are kept byte for byte. Names in 
 match no connection are listed. Nothing is written if a GM is unknown or a ``pmax`` is wrong.
 
 Usage:
-    python subnetwork_power/replace_gms.py NETWORK.gnf REPLACEMENTS.json [--output NEW.gnf]
+    python subnetwork_power/replace_gms.py NETWORK.gnf REPLACEMENTS.json [--gm-xlsx A.xlsx [B.xlsx ...]]
+        [--output NEW.gnf]
 """
 
 from __future__ import annotations
@@ -34,11 +38,19 @@ import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from simultaneous_power import gm_types_from_gnf, name_key, parse_fields, parse_gnf, to_float
+from simultaneous_power import (
+    GmType,
+    build_gm_library,
+    gm_types_from_gnf,
+    name_key,
+    parse_fields,
+    parse_gnf,
+    to_float,
+)
 
 #: Sections whose objects are connections that carry GMs.
 CONNECTION_SECTIONS = ("HOME",)
@@ -104,11 +116,16 @@ def read_replacements(path: str | Path) -> dict[str, list[NewGm]]:
     return replacements
 
 
-def gm_type_info(text: str) -> dict[str, GmTypeInfo]:
-    """Name key -> GM type in the ``[GM TYPE]`` section, with its ``CosPhi`` and whether it is a device."""
+def gm_type_info(text: str, library: Mapping[str, GmType] | None = None) -> dict[str, GmTypeInfo]:
+    """Name key -> GM type in the ``[GM TYPE]`` section, with its ``CosPhi`` and whether it is a device.
+
+    Whether a type is a device comes from ``library`` (the xlsx definitions) if it has the type, else
+    from the definition in the file.
+    """
     sections = parse_gnf(text)
     names, defined = gm_types_from_gnf(sections)
     kinds = {name_key(gm.name): not gm.is_base_load for gm in defined}
+    kinds.update({key: not gm.is_base_load for key, gm in (library or {}).items()})
     cos = {}
     for obj in sections.get("GM TYPE", []):
         number = to_float(obj.general.get("Number"))
@@ -132,7 +149,10 @@ def gm_lines(gms: Sequence[NewGm], types: Mapping[str, GmTypeInfo], connection: 
     for gm in gms:
         info = types.get(name_key(gm.name))
         if info is None:
-            raise ValueError(f"{connection!r}: GM {gm.name!r} is not in the [GM TYPE] section of the network")
+            raise ValueError(
+                f"{connection!r}: GM {gm.name!r} is not in the [GM TYPE] section of the network "
+                "nor in the xlsx files (--gm-xlsx)"
+            )
         if info.device is True and gm.pmax_kw is None:
             raise ValueError(f"{connection!r}: {info.name!r} is a device (one distribution) and needs a pmax")
         if info.device is False and gm.pmax_kw is not None:
@@ -142,18 +162,79 @@ def gm_lines(gms: Sequence[NewGm], types: Mapping[str, GmTypeInfo], connection: 
     return lines
 
 
+def _factor_line(tag: str, values: Iterable[float]) -> str:
+    return f"#{tag} " + " ".join(f"f{i}:{_format_number(v)}" for i, v in enumerate(values, start=1)) + " "
+
+
+def gm_type_lines(number: int, gm: GmType) -> list[str]:
+    """The ``[GM TYPE]`` lines (without line ending) that define ``gm`` as type ``number``."""
+    name = gm.name.replace("'", "''")
+    general = f"#General Number:{number} GMtype:'{name}' "
+    if gm.indicator:
+        general += f"Indicator:'{gm.indicator.replace(chr(39), chr(39) * 2)}' "
+    general += f"CosPhi:{_format_number(gm.cos if gm.cos is not None else 1.0)} "
+    if gm.correlation:
+        general += f"Correlation:{_format_number(gm.correlation)} "
+    lines = [general]
+    for s, comp in enumerate(gm.components, start=1):
+        lines.append(
+            f"#GM{s} Average:{_format_number(comp.average)} StandardDeviation:{_format_number(comp.deviation)} "
+        )
+        lines.append(_factor_line(f"WorkDays{s}", comp.workday))
+        lines.append(_factor_line(f"WeekendDays{s}", comp.weekend))
+        lines.append(_factor_line(f"Months{s}", comp.month))
+    if gm.trend is not None:
+        lines.append(_factor_line("TrendWorkDays", gm.trend.workday))
+        lines.append(_factor_line("TrendWeekendDays", gm.trend.weekend))
+        lines.append(_factor_line("TrendMonths", gm.trend.month))
+    return lines
+
+
+def add_missing_types(
+    types: dict[str, GmTypeInfo], replacements: Mapping[str, Sequence[NewGm]], library: Mapping[str, GmType]
+) -> list[tuple[int, GmType]]:
+    """Give every GM in ``replacements`` that is not in ``types`` but is in ``library`` the next free type
+    number, and add it to ``types``. Returns the new types in the order they are first used."""
+    added: list[tuple[int, GmType]] = []
+    next_number = max((info.number for info in types.values()), default=0) + 1
+    for gms in replacements.values():
+        for new in gms:
+            key = name_key(new.name)
+            if key in types or key not in library:
+                continue
+            gm = library[key]
+            cos = _format_number(gm.cos if gm.cos is not None else 1.0)
+            types[key] = GmTypeInfo(next_number, gm.name, cos, not gm.is_base_load)
+            added.append((next_number, gm))
+            next_number += 1
+    return added
+
+
 @dataclass
 class Result:
     text: str
     #: connection name -> number of connections with that name that were replaced
     replaced: Counter
     unmatched: list[str]
+    #: GM types added to the [GM TYPE] section: (type number, GM)
+    added: list[tuple[int, GmType]] = field(default_factory=list)
 
 
-def replace_gms(text: str, replacements: Mapping[str, Sequence[NewGm]]) -> Result:
-    """The network text with the GMs of every matched connection replaced; other lines are unchanged."""
-    types = gm_type_info(text)
+def replace_gms(
+    text: str, replacements: Mapping[str, Sequence[NewGm]], library: Mapping[str, GmType] | None = None
+) -> Result:
+    """The network text with the GMs of every matched connection replaced; other lines are unchanged.
+
+    GMs that the network does not have are taken from ``library`` (name key -> GM, from the xlsx files)
+    and added to the end of the ``[GM TYPE]`` section.
+    """
+    library = library or {}
+    types = gm_type_info(text, library)
+    added = add_missing_types(types, replacements, library)
     new_lines = {name: gm_lines(gms, types, name) for name, gms in replacements.items()}
+    type_lines = [line for number, gm in added for line in gm_type_lines(number, gm)]
+    if type_lines and "GM TYPE" not in parse_gnf(text):
+        raise ValueError("the network has no [GM TYPE] section to add the new GM types to")
 
     lines = text.splitlines(keepends=True)
     out: list[str] = []
@@ -176,6 +257,9 @@ def replace_gms(text: str, replacements: Mapping[str, Sequence[NewGm]]) -> Resul
         line_eol = line[len(body) :] or eol
         if _SECTION_RE.match(stripped):
             finish()
+            if section == "GM TYPE" and type_lines:  # end of the section: add the new types
+                out.extend(new + line_eol for new in type_lines)
+                type_lines = []
             section = _SECTION_RE.match(stripped).group(1).strip() or None  # type: ignore[union-attr]
             out.append(line)
             continue
@@ -196,7 +280,7 @@ def replace_gms(text: str, replacements: Mapping[str, Sequence[NewGm]]) -> Resul
         out.append(line)
     finish()
     unmatched = [name for name in replacements if name not in replaced]
-    return Result("".join(out), replaced, unmatched)
+    return Result("".join(out), replaced, unmatched, added)
 
 
 def _decode(raw: bytes) -> tuple[str, str]:
@@ -213,6 +297,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("gnf", type=Path, help="Network file (.gnf).")
     parser.add_argument("replacements", type=Path, help="JSON file: connection name -> list of new GMs.")
     parser.add_argument(
+        "--gm-xlsx",
+        type=Path,
+        nargs="+",
+        action="extend",
+        default=[],
+        metavar="XLSX",
+        help="xlsx files with GM definitions, for GMs that the network does not have yet. "
+        "A later file replaces a GM with the same name from an earlier one.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -228,7 +322,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     text, encoding = _decode(raw)
     try:
         replacements = read_replacements(args.replacements)
-        result = replace_gms(text, replacements)
+        library = build_gm_library([], args.gm_xlsx)
+        result = replace_gms(text, replacements, library)
     except (ValueError, json.JSONDecodeError) as error:
         print(f"Nothing written: {error}", file=sys.stderr)
         return 1
@@ -237,6 +332,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
     output.write_bytes(bom + result.text.encode("utf-8" if encoding == "utf-8-sig" else encoding))
 
+    if result.added:
+        print(f"Added {len(result.added)} GM type(s) to the [GM TYPE] section:")
+        for number, gm in result.added:
+            kind = f"base load, {len(gm.components)} distributions" if gm.is_base_load else "device"
+            print(f"  {number:>3}  {gm.name}  ({kind}; {gm.source})")
     total = sum(result.replaced.values())
     print(f"Replaced the GMs of {total} connection(s) for {len(result.replaced)} name(s).")
     for name, count in result.replaced.items():

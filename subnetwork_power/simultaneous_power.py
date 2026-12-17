@@ -312,6 +312,9 @@ class GmType:
     correlation: float = 0.0
     trend: GmTrend | None = None
     source: str = ""
+    #: Power factor and indicator from the definition, if given (not used in the calculation).
+    cos: float | None = None
+    indicator: str = ""
 
     @property
     def is_base_load(self) -> bool:
@@ -424,7 +427,17 @@ def gm_types_from_gnf(
                 month=_factors(obj.first("TrendMonths"), MONTHS_PER_YEAR),
             )
         if components or trend is not None:
-            types.append(GmType(name, components, _correlation(general.get("Correlation")), trend, source))
+            types.append(
+                GmType(
+                    name,
+                    components,
+                    _correlation(general.get("Correlation")),
+                    trend,
+                    source,
+                    to_float(general.get("CosPhi")),
+                    general.get("Indicator", "").strip(),
+                )
+            )
     return names, types
 
 
@@ -557,7 +570,16 @@ class _XlsxRow:
                 weekend=_factors(self.factors("TrendWeekend[", INTERVALS_PER_DAY), INTERVALS_PER_DAY),
                 month=_factors(self.factors("TrendMonth[", MONTHS_PER_YEAR), MONTHS_PER_YEAR),
             )
-        return GmType(str(name).strip(), _used_components(sets), _correlation(self.cell("Correlation")), trend, source)
+        indicator = self.cell("Indicator")
+        return GmType(
+            str(name).strip(),
+            _used_components(sets),
+            _correlation(self.cell("Correlation")),
+            trend,
+            source,
+            to_float(self.cell("Cos")),
+            str(indicator).strip() if indicator is not None else "",
+        )
 
 
 def gm_types_from_xlsx(path: str | Path) -> list[GmType]:
