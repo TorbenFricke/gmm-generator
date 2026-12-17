@@ -24,7 +24,7 @@ old ``#GM`` lines. All other lines of the file are kept byte for byte. Names in 
 match no connection are listed. Nothing is written if a GM is unknown or a ``pmax`` is wrong.
 
 Usage:
-    python replace_gms/replace_gms.py NETWORK.gnf REPLACEMENTS.json [--output NEW.gnf]
+    python subnetwork_power/replace_gms.py NETWORK.gnf REPLACEMENTS.json [--output NEW.gnf]
 """
 
 from __future__ import annotations
@@ -38,9 +38,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "subnetwork_power"))
-
-from simultaneous_power import gm_types_from_gnf, name_key, parse_fields, parse_gnf, to_float  # noqa: E402
+from simultaneous_power import gm_types_from_gnf, name_key, parse_fields, parse_gnf, to_float
 
 #: Sections whose objects are connections that carry GMs.
 CONNECTION_SECTIONS = ("HOME",)
@@ -215,7 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("gnf", type=Path, help="Network file (.gnf).")
     parser.add_argument("replacements", type=Path, help="JSON file: connection name -> list of new GMs.")
     parser.add_argument(
-        "--output", type=Path, default=None, help="New network file (default: replace_gms/output/<name>_replaced.gnf)."
+        "--output", type=Path, default=None, help="New network file (default: subnetwork_power/output/<name>_replaced.gnf)."
     )
     args = parser.parse_args(argv)
     output = args.output or DEFAULT_OUTPUT_DIR / f"{args.gnf.stem}_replaced.gnf"

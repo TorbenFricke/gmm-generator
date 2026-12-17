@@ -1,4 +1,4 @@
-"""Tests for the GM replacement script; run with ``pytest replace_gms/tests``."""
+"""Tests for the GM replacement script; run with ``pytest subnetwork_power/tests``."""
 
 from __future__ import annotations
 
@@ -9,16 +9,15 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
+EXAMPLES = HERE.parent / "examples"
 sys.path.insert(0, str(HERE.parent))
-sys.path.insert(0, str(ROOT / "subnetwork_power"))
 
 import replace_gms as rg  # noqa: E402
 import simultaneous_power as sp  # noqa: E402
 
-GNF = ROOT / "subnetwork_power" / "examples" / "example_network.gnf"
-JSON = HERE.parent / "examples" / "example_replacements.json"
-XLSX = [ROOT / "subnetwork_power" / "examples" / f"example_gms_{n}.xlsx" for n in ("household", "ev_solar")]
+GNF = EXAMPLES / "example_network.gnf"
+JSON = EXAMPLES / "example_replacements.json"
+XLSX = [EXAMPLES / f"example_gms_{n}.xlsx" for n in ("household", "ev_solar")]
 
 
 def gms_by_name(path: Path) -> dict[str, list[tuple[int, float | None, str]]]:
