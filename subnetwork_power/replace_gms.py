@@ -213,7 +213,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("gnf", type=Path, help="Network file (.gnf).")
     parser.add_argument("replacements", type=Path, help="JSON file: connection name -> list of new GMs.")
     parser.add_argument(
-        "--output", type=Path, default=None, help="New network file (default: subnetwork_power/output/<name>_replaced.gnf)."
+        "--output",
+        type=Path,
+        default=None,
+        help="New network file (default: subnetwork_power/output/<name>_replaced.gnf).",
     )
     args = parser.parse_args(argv)
     output = args.output or DEFAULT_OUTPUT_DIR / f"{args.gnf.stem}_replaced.gnf"
