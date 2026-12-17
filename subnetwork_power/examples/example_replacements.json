@@ -3,12 +3,19 @@
         {"name": "Example household"},
         {"name": "Example heat pump", "pmax": 3.5}
     ],
+    "Example home 2": [
+        {"name": "Example household"},
+        {"name": "Example cooker", "pmax": 7.5}
+    ],
     "Example home 4": [
         ["Example household"],
         ["Example EV charger", 11],
         ["Example solar panels", 4.2]
     ],
     "Example home 12": [],
+    "Example home 13": [
+        {"name": "Example office"}
+    ],
     "Example home 99": [
         {"name": "Example household"}
     ]

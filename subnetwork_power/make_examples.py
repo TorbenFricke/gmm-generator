@@ -12,6 +12,8 @@
   must come from the xlsx files.
 - ``example_gms_household.xlsx``: the household GM.
 - ``example_gms_ev_solar.xlsx``: the EV charger and solar GMs.
+- ``example_gms_new.xlsx``: two GMs that are not in the network, for ``replace_gms.py``: a cooker
+  (device) and an office (base load with three distributions).
 
 All names and numbers are made up.
 
@@ -79,6 +81,21 @@ EXAMPLE_GMS: dict[str, dict] = {
         ],
         "trend": None,
     },
+    "Example cooker": {
+        "correlation": 0.0,
+        "cos": 0.95,
+        "components": [(60.0, 20.0, 0.02 + 0.3 * _bump(18, 1), 0.02 + 0.25 * _bump(12.5, 1.5), np.ones(12))],
+        "trend": None,
+    },
+    "Example office": {
+        "correlation": 0.0,
+        "components": [
+            (0.4, 0.1, 0.9 - 0.6 * _bump(12, 3), 0.95 - 0.1 * _bump(12, 3), np.ones(12)),
+            (1.8, 0.5, 0.1 + 0.5 * _bump(12, 3), 0.05 + 0.1 * _bump(12, 3), WINTER_PEAK),
+            (5.0, 2.0, 0.01 + 0.1 * _bump(10, 2), 0.01 * np.ones(96), WINTER_PEAK),
+        ],
+        "trend": None,
+    },
 }  # fmt: skip
 
 #: GM type numbers in the example network.
@@ -109,7 +126,12 @@ def xlsx_columns() -> list[str]:
 
 def gm_xlsx_row(name: str) -> dict[str, Cell]:
     gm = EXAMPLE_GMS[name]
-    row: dict[str, Cell] = {"Name": name, "Cos": 1.0, "Indicator": name.split()[1], "Correlation": gm["correlation"]}
+    row: dict[str, Cell] = {
+        "Name": name,
+        "Cos": gm.get("cos", 1.0),
+        "Indicator": name.split()[1],
+        "Correlation": gm["correlation"],
+    }
     for s, (average, deviation, workday, weekend, month) in enumerate(gm["components"], start=1):
         row[f"Average[{s}]"] = average
         row[f"Deviation[{s}]"] = deviation
@@ -288,6 +310,7 @@ def write_examples(out_dir: str | Path = EXAMPLES_DIR) -> list[Path]:
         gnf,
         write_gm_xlsx(out / "example_gms_household.xlsx", ["Example household"]),
         write_gm_xlsx(out / "example_gms_ev_solar.xlsx", ["Example EV charger", "Example solar panels"]),
+        write_gm_xlsx(out / "example_gms_new.xlsx", ["Example cooker", "Example office"]),
     ]
 
 

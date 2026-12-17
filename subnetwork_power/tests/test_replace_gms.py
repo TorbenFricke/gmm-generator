@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 HERE = Path(__file__).resolve().parent
@@ -18,6 +19,7 @@ import simultaneous_power as sp  # noqa: E402
 GNF = EXAMPLES / "example_network.gnf"
 JSON = EXAMPLES / "example_replacements.json"
 XLSX = [EXAMPLES / f"example_gms_{n}.xlsx" for n in ("household", "ev_solar")]
+NEW_XLSX = EXAMPLES / "example_gms_new.xlsx"
 
 
 def gms_by_name(path: Path) -> dict[str, list[tuple[int, float | None, str]]]:
@@ -28,25 +30,80 @@ def gms_by_name(path: Path) -> dict[str, list[tuple[int, float | None, str]]]:
     }
 
 
-def run(tmp_path: Path, replacements: object, gnf: Path = GNF, name: str = "out") -> tuple[int, Path]:
+def run(
+    tmp_path: Path, replacements: object, gnf: Path = GNF, name: str = "out", xlsx: tuple[Path, ...] = ()
+) -> tuple[int, Path]:
     path = tmp_path / f"{name}.json"
     path.write_text(json.dumps(replacements), encoding="utf-8")
     out = tmp_path / f"{name}.gnf"
-    return rg.main([str(gnf), str(path), "--output", str(out)]), out
+    extra = ["--gm-xlsx", *map(str, xlsx)] if xlsx else []
+    return rg.main([str(gnf), str(path), *extra, "--output", str(out)]), out
 
 
 def test_example_replacements(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out = tmp_path / "new.gnf"
-    assert rg.main([str(GNF), str(JSON), "--output", str(out)]) == 0
+    assert rg.main([str(GNF), str(JSON), "--gm-xlsx", str(NEW_XLSX), "--output", str(out)]) == 0
     before, after = gms_by_name(GNF), gms_by_name(out)
     assert after["Example home 1"] == [(1, None, "1"), (4, 0.0035, "1")]
+    assert after["Example home 2"] == [(1, None, "1"), (5, 0.0075, "0,95")]  # cooker added as type 5
     assert after["Example home 4"] == [(1, None, "1"), (2, 0.011, "1"), (3, 0.0042, "1")]
     assert after["Example home 12"] == []
-    changed = {"Example home 1", "Example home 4", "Example home 12"}
+    assert after["Example home 13"] == [(6, None, "1")]  # office added as type 6
+    changed = {"Example home 1", "Example home 2", "Example home 4", "Example home 12", "Example home 13"}
     assert {name: gms for name, gms in after.items() if name not in changed} == {
         name: gms for name, gms in before.items() if name not in changed
     }
-    assert "Example home 99" in capsys.readouterr().out
+    console = capsys.readouterr().out
+    assert "Example home 99" in console
+    assert "5  Example cooker  (device;" in console and "6  Example office  (base load, 3 distributions;" in console
+
+
+def test_added_gm_types_match_the_xlsx_definitions(tmp_path: Path) -> None:
+    code, out = run(tmp_path, {"Example home 2": [["Example cooker", 7.5]], "Example home 3": [["Example office"]]},
+                    xlsx=(NEW_XLSX, *XLSX))  # fmt: skip
+    assert code == 0
+    names, defined = sp.gm_types_from_gnf(sp.read_gnf(out))
+    assert names == {**sp.gm_types_from_gnf(sp.read_gnf(GNF))[0], 5: "Example cooker", 6: "Example office"}
+    written = {gm.name: gm for gm in defined}
+    for original in sp.gm_types_from_xlsx(NEW_XLSX):
+        gm = written[original.name]
+        assert gm.cos == original.cos and gm.indicator == original.indicator
+        assert gm.correlation == original.correlation and len(gm.components) == len(original.components)
+        for ours, theirs in zip(gm.components, original.components):
+            assert (ours.average, ours.deviation) == pytest.approx((theirs.average, theirs.deviation))
+            for a, b in ((ours.workday, theirs.workday), (ours.weekend, theirs.weekend), (ours.month, theirs.month)):
+                np.testing.assert_allclose(a, b, atol=1e-9)
+    # the household and EV charger are in the network already: not added again, no new numbers
+    assert "Example household" not in [gm.name for gm in defined]
+
+
+def test_new_types_go_to_the_end_of_the_gm_type_section(tmp_path: Path) -> None:
+    code, out = run(tmp_path, {"Example home 2": [["Example cooker", 7.5]]}, xlsx=(NEW_XLSX,))
+    assert code == 0
+    old, new = GNF.read_bytes().split(b"\r\n"), out.read_bytes().split(b"\r\n")
+    start = old.index(b"[GM TYPE]")
+    end = old.index(b"[]", start)
+    assert new[:end] == old[:end]  # the existing types are unchanged
+    assert new[end].startswith(b"#General Number:5 GMtype:'Example cooker' Indicator:'cooker' CosPhi:0,95 ")
+    assert new[end + 1].startswith(b"#GM1 Average:60 StandardDeviation:20 ")
+    assert [line[:12] for line in new[end + 2 : end + 5]] == [b"#WorkDays1 f", b"#WeekendDays", b"#Months1 f1:"]
+    assert new[end + 5] == b"[]"
+
+
+def test_unused_xlsx_gms_are_not_added(tmp_path: Path) -> None:
+    code, out = run(tmp_path, {"Example home 1": [["Example household"]]}, xlsx=(NEW_XLSX, *XLSX))
+    assert code == 0
+    assert sp.gm_types_from_gnf(sp.read_gnf(out))[0] == sp.gm_types_from_gnf(sp.read_gnf(GNF))[0]
+
+
+def test_kind_of_gm_also_comes_from_the_xlsx(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # the household is only named in the network; its xlsx definition has two distributions
+    code, _out = run(tmp_path, {"Example home 1": [["Example household", 11]]}, xlsx=tuple(XLSX))
+    assert code == 1 and "is a base load" in capsys.readouterr().err
+    code, _out = run(tmp_path, {"Example home 1": [["Example office", 11]]}, xlsx=(NEW_XLSX,))
+    assert code == 1 and "is a base load" in capsys.readouterr().err
+    code, _out = run(tmp_path, {"Example home 1": [["Example cooker"]]}, xlsx=(NEW_XLSX,))
+    assert code == 1 and "is a device" in capsys.readouterr().err
 
 
 def test_other_lines_are_kept_byte_for_byte(tmp_path: Path) -> None:
@@ -88,7 +145,7 @@ def test_duplicate_connection_names_are_all_replaced(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("gms", "message"),
     [
-        ([["Unknown GM"]], "not in the [GM TYPE] section"),
+        ([["Unknown GM"]], "nor in the xlsx files (--gm-xlsx)"),
         ([["Example heat pump"]], "is a device"),
         ([{"name": "Example heat pump", "pmax": -1}], "positive number"),
         ([{"name": "Example heat pump", "kw": 2}], "unknown key"),
@@ -128,7 +185,11 @@ def test_names_given_twice_and_overwriting_the_input_are_refused(tmp_path: Path)
 
 def test_new_network_works_in_the_subnetwork_calculation(tmp_path: Path) -> None:
     out = tmp_path / "new.gnf"
-    assert rg.main([str(GNF), str(JSON), "--output", str(out)]) == 0
+    assert rg.main([str(GNF), str(JSON), "--gm-xlsx", str(NEW_XLSX), "--output", str(out)]) == 0
     subs = sp.find_subnetworks(sp.read_gnf(out))
-    assert subs[0].gm_counts == {(1, None): 10, (3, 5.0): 8, (3, 4.2): 1, (2, 7.4): 2, (2, 11.0): 1, (4, 3.5): 1}
+    assert subs[0].gm_counts == {
+        (1, None): 10, (3, 5.0): 7, (3, 4.2): 1, (2, 7.4): 1, (2, 11.0): 1, (4, 3.5): 1, (5, 7.5): 1
+    }  # fmt: skip
+    assert subs[1].gm_counts == {(1, None): 3, (4, 2.2): 3, (6, None): 1}
+    # the added types are defined in the new network file, so the calculation needs no extra xlsx for them
     assert sp.main([str(out), "--gm-xlsx", *map(str, XLSX), "--runs", "500", "--output", str(tmp_path / "p")]) == 0

@@ -42,7 +42,7 @@ def test_parse_fields_handles_quotes_and_decimal_commas() -> None:
 def test_examples_are_up_to_date(tmp_path: Path) -> None:
     make_examples.write_examples(tmp_path)
     assert (tmp_path / "example_network.gnf").read_bytes() == GNF.read_bytes()
-    for path in XLSX:
+    for path in [*XLSX, EXAMPLES / "example_gms_new.xlsx"]:
         assert sp.read_xlsx_rows(tmp_path / path.name) == sp.read_xlsx_rows(path)
 
 

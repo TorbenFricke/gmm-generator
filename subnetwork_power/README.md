@@ -132,13 +132,14 @@ percentile. On the networks tested, 40 candidates gave the same peaks and peak t
 name and writes a new network file; the rest of the network is not changed.
 
 ```bash
-python subnetwork_power/replace_gms.py NETWORK.gnf REPLACEMENTS.json [--output NEW.gnf]
+python subnetwork_power/replace_gms.py NETWORK.gnf REPLACEMENTS.json \
+    [--gm-xlsx gms_a.xlsx gms_b.xlsx] [--output NEW.gnf]
 ```
 
 Try it on the synthetic example:
 
 ```bash
-python subnetwork_power/replace_gms.py subnetwork_power/examples/example_network.gnf subnetwork_power/examples/example_replacements.json
+python subnetwork_power/replace_gms.py subnetwork_power/examples/example_network.gnf subnetwork_power/examples/example_replacements.json --gm-xlsx subnetwork_power/examples/example_gms_new.xlsx
 ```
 
 The new file goes to `--output`, by default `subnetwork_power/output/<network name>_replaced.gnf`
@@ -160,17 +161,31 @@ value is the complete new list of GMs of that connection:
 }
 ```
 
-- `name`: the name of a GM type in the `[GM TYPE]` section of the network file. Case and spaces
-  around it are ignored. It gives the GM type number, and the `Cos` of the connection is the type's
-  `CosPhi`.
+- `name`: the name of a GM type. Case and spaces around it are ignored. The `Cos` of the
+  connection is the type's `CosPhi` (1 if not given).
 - `pmax`: peak power of a device in **kW**. The file stores it as `P` in MW.
-  - A GM with one distribution in the network file is a device and needs `pmax`.
+  - A GM with one distribution is a device and needs `pmax`.
   - A GM with more than one distribution is a base load. Its power is in the GM itself, so it has no
     `pmax`.
-  - A GM type that is only named in the network file (its definition is elsewhere, such as in an
-    xlsx file) is not checked.
+  - The definition in the xlsx files decides which kind a GM is, else the one in the network file.
+    A GM type without any definition is not checked.
 - A GM can also be written as `[name, pmax]`, `[name]` or just `"name"`.
 - An empty list removes all GMs of the connection.
+
+### GM types that the network does not have yet
+
+A GM that is in the `[GM TYPE]` section of the network keeps its type number and definition there.
+Any other GM must be in one of the xlsx files given with `--gm-xlsx` (same layout as for
+`simultaneous_power.py`; a later file replaces a GM with the same name). The script then adds it to the
+end of the `[GM TYPE]` section:
+
+- It gets the next free type number, in the order the GMs first appear in the JSON file.
+- It gets its distributions (`#GM1` to `#GM4`, with their day and month factors), and its trend,
+  correlation, `Cos` and `Indicator` if the xlsx file has them.
+- Only GMs that a connection in the JSON file uses are added.
+
+The new network file then holds these definitions, so `simultaneous_power.py` needs no xlsx file for
+them.
 
 ### What changes
 
@@ -180,8 +195,10 @@ value is the complete new list of GMs of that connection:
 - If several connections have the same name, all of them are changed; the console says so.
 - Names that match no connection are listed in the console; the rest is still written.
 - All other lines stay byte for byte the same, including the line endings and the text encoding.
-- The script writes nothing if a GM name is not in the network, a device has no `pmax`, a base load
-  has one, or the JSON file is malformed or has a name twice.
+- New GM types are added to the end of the `[GM TYPE]` section; the types already there do not change.
+- The script writes nothing if a GM is neither in the network nor in the xlsx files, a device has no
+  `pmax`, a base load has one, an xlsx file is incomplete, or the JSON file is malformed or has a name
+  twice.
 
 The new file can be used directly with `subnetwork_power/simultaneous_power.py`.
 
@@ -193,7 +210,8 @@ The new file can be used directly with `subnetwork_power/simultaneous_power.py`.
 - `replace_gms.py`: replaces the GMs of connections by name (see
   [Replacing GMs per connection](#replacing-gms-per-connection)).
 - `make_examples.py`: writes the synthetic network and xlsx files in `examples/`. All names and
-  numbers in them are made up. `examples/example_replacements.json` belongs to `replace_gms.py`.
+  numbers in them are made up. `examples/example_replacements.json` and `examples/example_gms_new.xlsx`
+  (two GMs that are not in the network) belong to `replace_gms.py`.
 - `tests/`: run with `pytest subnetwork_power/tests`.
 
 `.gnf` files (except the example) and `output/` are git-ignored, so real networks and results stay
