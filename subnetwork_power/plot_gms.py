@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from simultaneous_power import DAY_TYPES, ActiveLoad, GmKey, GmType, TimeStep
+from simultaneous_power import ActiveLoad, GmKey, GmType, TimeStep
 
 #: Number of power bins in the plot.
 NUM_BINS = 300
@@ -39,12 +39,11 @@ FILL_ALPHA = 0.08
 
 def time_step_from_datetime(moment: datetime) -> TimeStep:
     """Saturday and Sunday are weekend days; the time is rounded down to the quarter hour."""
-    day_type = DAY_TYPES[1] if moment.weekday() >= 5 else DAY_TYPES[0]
-    return TimeStep(day_type, moment.month, (moment.hour * 60 + moment.minute) // 15)
+    return TimeStep.from_datetime(moment)
 
 
 def _index(step: TimeStep) -> tuple[int, int, int]:
-    return (DAY_TYPES.index(step.day_type), step.month - 1, step.interval)
+    return step.index
 
 
 def on_probabilities(gm: GmType, step: TimeStep) -> list[float]:

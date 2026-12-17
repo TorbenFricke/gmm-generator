@@ -29,6 +29,7 @@ python subnetwork_power/simultaneous_power.py subnetwork_power/examples/example_
 | `--output STEM` | Writes `STEM.csv` and `STEM_by_gm.csv`. Default: `subnetwork_power/output/<gnf name>` (git-ignored). |
 | `--no-gnf-gms` | Ignores the GM definitions in the `.gnf` file, so every GM must come from the xlsx files. |
 | `--skip-missing` | Leaves out GMs that have no definition. Without it, the script stops and lists them. |
+| `--time "YYYY-MM-DD HH:MM"` | Calculates all subnetworks at this moment instead of at their own peak. Saturday and Sunday count as weekend days, the time is rounded down to the quarter hour and the year is ignored. The output columns stay the same; the peak and feed-in times are then this moment. |
 | `--plot-time "YYYY-MM-DD HH:MM"` | Also plots all GMs (type and P) of the network overlaid for one connection at this time stamp. |
 | `--plot-file PNG` | Plot file. Default: `STEM_gms_<time stamp>.png`. |
 | `--plot-show` | Also opens the plot in an interactive window: zoom and pan with the toolbar, click a legend entry to hide or show a GM. The script finishes when you close the window. |
