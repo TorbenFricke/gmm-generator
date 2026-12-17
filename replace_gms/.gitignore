@@ -1,0 +1,3 @@
+# Real network files and results stay local: only the example replacement file may be committed.
+*.gnf
+output/

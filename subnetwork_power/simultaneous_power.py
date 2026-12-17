@@ -162,7 +162,11 @@ def read_gnf(path: str | Path) -> dict[str, list[GnfObject]]:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("cp1252")
+    return parse_gnf(text)
 
+
+def parse_gnf(text: str) -> dict[str, list[GnfObject]]:
+    """Like :func:`read_gnf`, for the text of a ``.gnf`` file."""
     sections: dict[str, list[GnfObject]] = defaultdict(list)
     section: str | None = None
     current: GnfObject | None = None
