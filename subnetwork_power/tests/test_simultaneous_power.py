@@ -266,6 +266,17 @@ def test_base_load_and_device_add_up() -> None:
     np.testing.assert_allclose(totals, 4 * 1.0 + 2 * 3.0)
 
 
+def test_calculation_at_a_fixed_time() -> None:
+    workday = np.zeros(96)
+    workday[72] = 1.0  # on at 18:00 only
+    gm = sp.GmType("x", (sp.GmComponent(100.0, 0.0, workday, workday, np.ones(12)),))
+    at_peak = sp.simultaneous_power({(1, 2.0): 3}, {1: gm}, at=sp.TimeStep("workday", 3, 72))
+    assert at_peak.peak_kw == pytest.approx(6.0) and at_peak.feed_in_kw == pytest.approx(6.0)
+    assert at_peak.peak_time == at_peak.feed_in_time == sp.TimeStep("workday", 3, 72)
+    at_night = sp.simultaneous_power({(1, 2.0): 3}, {1: gm}, at=sp.TimeStep("weekend", 7, 8))
+    assert at_night.peak_kw == 0.0 and at_night.peak_time == sp.TimeStep("weekend", 7, 8)
+
+
 def test_number_of_distributions_decides_the_kind_of_gm() -> None:
     base, device = base_gm((1.0, 0.0, 0.5), (3.0, 0.0, 0.5)), flat_gm(50.0, 0.0)
     assert base.is_base_load and not device.is_base_load
@@ -347,6 +358,18 @@ def test_plotted_load_has_no_negative_power() -> None:
 
 
 # --- command line ------------------------------------------------------------------------------
+
+
+def test_cli_time_applies_to_all_subnetworks(tmp_path: Path) -> None:
+    args = [str(GNF), "--gm-xlsx", *map(str, XLSX), "--runs", "2000", "--time", "2026-07-04 13:20", "--output"]
+    assert sp.main([*args, str(tmp_path / "t")]) == 0
+    with open(tmp_path / "t.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 3
+    for row in rows:  # a Saturday, rounded down to 13:15
+        assert (row["peak_month"], row["peak_day_type"], row["peak_time"]) == ("7", "weekend", "13:15")
+        assert (row["feed_in_month"], row["feed_in_day_type"], row["feed_in_time"]) == ("7", "weekend", "13:15")
+        assert float(row["p1_kw"]) <= float(row["p99_kw"])
 
 
 def test_cli_writes_csvs_and_plot(tmp_path: Path) -> None:

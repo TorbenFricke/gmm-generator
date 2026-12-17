@@ -46,8 +46,11 @@ one row per GM. The script stops if a column that a GM needs is missing from the
 Usage:
     python subnetwork_power/simultaneous_power.py NETWORK.gnf [--gm-xlsx A.xlsx [B.xlsx ...]]
         [--percentile 99] [--runs 20000] [--seed 42] [--candidates 10] [--no-generation]
-        [--output STEM] [--no-gnf-gms] [--skip-missing]
+        [--output STEM] [--no-gnf-gms] [--skip-missing] [--time "2026-01-15 18:00"]
         [--plot-time "2026-01-15 18:00" [--plot-file PNG] [--plot-show]]
+
+``--time`` calculates every subnetwork at that one moment instead of searching for its peak: the
+simultaneous power and the feed-in are then the ``--percentile`` and the opposite percentile there.
 
 ``--plot-time`` also plots the power distribution of one connection for all GMs (type and P) in the
 network at that time stamp, overlaid in one plot: chance per power bin on the y axis, power on the x axis.
@@ -753,6 +756,17 @@ class TimeStep:
         day, month, interval = (int(i) for i in index)
         return cls(DAY_TYPES[day], month + 1, interval)
 
+    @classmethod
+    def from_datetime(cls, moment: datetime) -> TimeStep:
+        """Saturday and Sunday are weekend days; the time is rounded down to the quarter hour."""
+        day_type = DAY_TYPES[1] if moment.weekday() >= 5 else DAY_TYPES[0]
+        return cls(day_type, moment.month, (moment.hour * 60 + moment.minute) // 15)
+
+    @property
+    def index(self) -> tuple[int, int, int]:
+        """Index into arrays of shape ``TIME_SHAPE``."""
+        return (DAY_TYPES.index(self.day_type), self.month - 1, self.interval)
+
 
 @dataclass
 class PowerResult:
@@ -868,12 +882,13 @@ def simultaneous_power(
     runs: int = DEFAULT_RUNS,
     seed: int | None = DEFAULT_SEED,
     candidates: int = DEFAULT_CANDIDATES,
+    at: TimeStep | None = None,
 ) -> PowerResult:
     """Simultaneous power of a group of connections; ``gm_types`` maps every used type number to a GM.
 
     The ``candidates`` time steps with the highest (lowest) normal-approximation percentile are
     simulated with ``runs`` Monte Carlo runs each; the highest simulated ``percentile`` is the peak and
-    the lowest ``100 - percentile`` is the largest feed-in.
+    the lowest ``100 - percentile`` is the largest feed-in. With ``at`` only that time step is simulated.
     """
     if not 50.0 < percentile < 100.0:
         raise ValueError("percentile must be between 50 and 100")
@@ -885,6 +900,8 @@ def simultaneous_power(
     def extreme(score: np.ndarray, pct: float, highest: bool) -> tuple[float, tuple[int, int, int]]:
         order = np.argsort(score, axis=None, kind="stable")
         picks = order[::-1][:candidates] if highest else order[:candidates]
+        if at is not None:
+            picks = np.array([np.ravel_multi_index(at.index, TIME_SHAPE)])
         best: tuple[float, tuple[int, int, int]] | None = None
         for flat in picks:
             index = tuple(int(i) for i in np.unravel_index(flat, TIME_SHAPE))
@@ -977,6 +994,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--skip-missing", action="store_true", help="Leave out GMs without a definition instead of stopping."
     )
     parser.add_argument(
+        "--time",
+        type=datetime.fromisoformat,
+        default=None,
+        metavar="YYYY-MM-DD HH:MM",
+        help="Calculate all subnetworks at this time stamp instead of at their own peak "
+        "(month, workday/weekend and quarter hour are used; the year is ignored).",
+    )
+    parser.add_argument(
         "--plot-time",
         type=datetime.fromisoformat,
         default=None,
@@ -1058,11 +1083,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         kind = f"base load, {len(gm.components)} distributions" if gm.is_base_load else "device"
         print(f"  {number:>3}  {gm.name}  ({kind}; {gm.source})")
 
+    at = TimeStep.from_datetime(args.time) if args.time is not None else None
     summary_rows = []
     gm_rows = []
     for sub in subnetworks:
         counts = {key: n for key, n in sub.gm_counts.items() if key[0] in gm_types}
-        result = simultaneous_power(counts, gm_types, args.percentile, args.runs, args.seed, args.candidates)
+        result = simultaneous_power(counts, gm_types, args.percentile, args.runs, args.seed, args.candidates, at)
         per_connection = result.peak_kw / sub.connections if sub.connections else None
         summary_rows.append(
             [
@@ -1094,7 +1120,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         gm_rows,
     )
 
-    print(f"\nSimultaneous power, P{args.percentile:g} (kW); lowest P{100 - args.percentile:g} as feed-in:")
+    if at is None:
+        print(f"\nSimultaneous power, P{args.percentile:g} (kW); lowest P{100 - args.percentile:g} as feed-in:")
+    else:
+        when = f"{args.time:%Y-%m-%d %H:%M} (month {at.month}, {at.day_type} {at.clock})"
+        print(f"\nSimultaneous power at {when}, P{args.percentile:g} (kW); P{100 - args.percentile:g} as feed-in:")
     width = max([len(str(row[0])) for row in summary_rows] + [4]) + 2
     print(f"{'':{width}}{'sources':>8}{'conn.':>7}{'peak kW':>10}{'kW/conn.':>10}  {'peak at':<22}{'feed-in kW':>11}")
     for row in summary_rows:
@@ -1105,9 +1135,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"\nWrote {summary_path}\nWrote {by_gm_path}")
 
     if args.plot_time is not None:
-        from plot_gms import plot_gm_distributions, time_step_from_datetime
+        from plot_gms import plot_gm_distributions
 
-        step = time_step_from_datetime(args.plot_time)
+        step = TimeStep.from_datetime(args.plot_time)
         keys = {key for sub in subnetworks for key in sub.gm_counts if key[0] in gm_types}
         plot_path = args.plot_file or stem.with_name(f"{stem.name}_gms_{args.plot_time:%Y%m%d_%H%M}.png")
         when = f"month {step.month}, {step.day_type} {step.clock}"
