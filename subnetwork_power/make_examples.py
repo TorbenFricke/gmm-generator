@@ -13,7 +13,8 @@
 - ``example_gms_household.xlsx``: the household GM.
 - ``example_gms_ev_solar.xlsx``: the EV charger and solar GMs.
 - ``example_gms_new.xlsx``: two GMs that are not in the network, for ``replace_gms.py``: a cooker
-  (device) and an office (base load with three distributions).
+  (device, indicator ``Koken``) and an office (base load with three distributions, indicator
+  ``Belasting``).
 
 All names and numbers are made up.
 
@@ -84,11 +85,13 @@ EXAMPLE_GMS: dict[str, dict] = {
     "Example cooker": {
         "correlation": 0.0,
         "cos": 0.95,
+        "indicator": "Koken",
         "components": [(60.0, 20.0, 0.02 + 0.3 * _bump(18, 1), 0.02 + 0.25 * _bump(12.5, 1.5), np.ones(12))],
         "trend": None,
     },
     "Example office": {
         "correlation": 0.0,
+        "indicator": "Belasting",
         "components": [
             (0.4, 0.1, 0.9 - 0.6 * _bump(12, 3), 0.95 - 0.1 * _bump(12, 3), np.ones(12)),
             (1.8, 0.5, 0.1 + 0.5 * _bump(12, 3), 0.05 + 0.1 * _bump(12, 3), WINTER_PEAK),
@@ -129,7 +132,7 @@ def gm_xlsx_row(name: str) -> dict[str, Cell]:
     row: dict[str, Cell] = {
         "Name": name,
         "Cos": gm.get("cos", 1.0),
-        "Indicator": name.split()[1],
+        "Indicator": gm.get("indicator", name.split()[1]),
         "Correlation": gm["correlation"],
     }
     for s, (average, deviation, workday, weekend, month) in enumerate(gm["components"], start=1):
