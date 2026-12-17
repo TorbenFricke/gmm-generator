@@ -2,7 +2,8 @@
 
 `simultaneous_power.py` reads a `.gnf` network file, splits it into subnetworks and computes the
 simultaneous active power of every subnetwork from the GMs of its connections. Phases, currents,
-cos φ and voltage drops are ignored.
+cos φ and voltage drops are ignored. `replace_gms.py` replaces the GMs of connections by name; see
+[Replacing GMs per connection](#replacing-gms-per-connection).
 
 ```bash
 python subnetwork_power/simultaneous_power.py NETWORK.gnf \
