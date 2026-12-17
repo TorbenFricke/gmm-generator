@@ -22,6 +22,9 @@ connection::
   not checked.
 - An empty list removes all GMs of the connection.
 
+A connection name in the network that starts with ``$`` is hexadecimal and is decoded before it is
+matched (see :func:`decode_name`); the JSON file uses the decoded name.
+
 Every connection with a matching name gets exactly the listed GMs, in that order, in place of its
 old ``#GM`` lines. All other lines of the file are kept byte for byte. Names in the JSON file that
 match no connection are listed. Nothing is written if a GM is unknown or a ``pmax`` is wrong.
@@ -58,6 +61,28 @@ DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 KW_PER_MW = 1000.0
 
 _SECTION_RE = re.compile(r"^\[(.*)\]$")
+_HEX_NAME_RE = re.compile(r"\$((?:[0-9A-Fa-f]{2})+)")
+
+
+def decode_name(name: str) -> str:
+    """A connection name as text: a name of ``$`` and hexadecimal digits is decoded, others are returned as is.
+
+    The hex digits are bytes: UTF-16 (little endian), as Windows programs write it, if they contain a
+    zero byte (UTF-8 and Windows-1252 text never does), otherwise UTF-8, or Windows-1252 if that fails.
+    """
+    match = _HEX_NAME_RE.fullmatch(name.strip())
+    if match is None:
+        return name
+    raw = bytes.fromhex(match.group(1))
+    if len(raw) % 2 == 0 and 0 in raw:
+        try:
+            return raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            return name
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252")
 
 
 @dataclass(frozen=True)
@@ -267,7 +292,11 @@ def replace_gms(
             finish()
             name = parse_fields(stripped[len("#General") :]).get("Name", "").strip()
             out.append(line)
-            if section in CONNECTION_SECTIONS and name in new_lines:
+            keys = list(dict.fromkeys(n for n in (decode_name(name).strip(), name) if n in new_lines))
+            if section in CONNECTION_SECTIONS and len(keys) > 1:
+                raise ValueError(f"{keys[0]!r} and {keys[1]!r} are given for the same connection")
+            if section in CONNECTION_SECTIONS and keys:
+                name = keys[0]
                 current, inserted, eol = name, False, line_eol
                 pending_after_general = len(out)
                 replaced[name] += 1

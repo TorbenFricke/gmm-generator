@@ -148,7 +148,14 @@ The new file goes to `--output`, by default `subnetwork_power/output/<network na
 ### The JSON file
 
 Every key is the name of a connection: the `Name:'…'` of a connection in the `[HOME]` section. Its
-value is the complete new list of GMs of that connection:
+value is the complete new list of GMs of that connection.
+
+A name in the network that starts with `$` is hexadecimal, for example `$4B0061007300` for `Kas`.
+The script decodes it before matching, so the JSON file uses the readable name. If the bytes contain
+a zero byte they are read as UTF-16, as Windows programs write it, otherwise as UTF-8 (or
+Windows-1252).
+A name that is not valid hexadecimal after the `$` is matched as it is, and so is a JSON key with
+the hexadecimal text itself. Giving one connection under both names stops the script.
 
 ```json
 {

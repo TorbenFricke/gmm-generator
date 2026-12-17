@@ -133,6 +133,34 @@ def test_a_connection_without_gms_gets_them_after_its_general_line(tmp_path: Pat
     assert lines[i + 1] == "#GM GMTypeNumber:4 P:0,002 Cos:1 "
 
 
+@pytest.mark.parametrize(
+    ("text", "encoding"), [("Kas \u00e9\u20ac", "utf-16-le"), ("Kas \u00e9\u20ac", "utf-8"), ("Kas \u00e9", "cp1252")]
+)
+def test_hex_names_are_decoded(text: str, encoding: str) -> None:
+    assert rg.decode_name("$" + text.encode(encoding).hex().upper()) == text
+    assert rg.decode_name("$" + text.encode(encoding).hex()) == text  # lower case digits
+
+
+@pytest.mark.parametrize("name", ["$", "$4B6", "$ZZ", "$5 off", "Example home 1", "4B61", "$00D8"])
+def test_names_that_are_not_hex_stay_as_they_are(name: str) -> None:
+    assert rg.decode_name(name) == name
+
+
+def test_connections_with_hex_names_are_matched(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    hex_name = "$" + "Example home 2".encode("utf-16-le").hex().upper()
+    gnf = tmp_path / "hex.gnf"
+    gnf.write_bytes(GNF.read_bytes().replace(b"Name:'Example home 2'", f"Name:'{hex_name}'".encode()))
+    code, out = run(tmp_path, {"Example home 2": [["Example household"]], hex_name: []}, gnf)
+    assert code == 1  # the decoded and the hex name are the same connection, so it is given twice
+    assert "given for the same connection" in capsys.readouterr().err
+    code, out = run(tmp_path, {"Example home 2": [["Example household"]]}, gnf)
+    assert code == 0
+    assert gms_by_name(out)[hex_name] == [(1, None, "1")]
+    assert f"Name:'{hex_name}'".encode() in out.read_bytes()  # the name itself is kept
+    code, out = run(tmp_path, {hex_name: [["Example household"]]}, gnf, name="raw")
+    assert code == 0 and gms_by_name(out)[hex_name] == [(1, None, "1")]
+
+
 def test_duplicate_connection_names_are_all_replaced(tmp_path: Path) -> None:
     twice = tmp_path / "twice.gnf"
     twice.write_bytes(GNF.read_bytes().replace(b"Name:'Example home 2'", b"Name:'Example home 1'"))
