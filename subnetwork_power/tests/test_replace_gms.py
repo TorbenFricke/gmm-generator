@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parent / "examples"
 sys.path.insert(0, str(HERE.parent))
 
+import make_examples  # noqa: E402
 import replace_gms as rg  # noqa: E402
 import simultaneous_power as sp  # noqa: E402
 
@@ -67,7 +68,7 @@ def test_added_gm_types_match_the_xlsx_definitions(tmp_path: Path) -> None:
     written = {gm.name: gm for gm in defined}
     for original in sp.gm_types_from_xlsx(NEW_XLSX):
         gm = written[original.name]
-        assert gm.cos == original.cos and gm.indicator == original.indicator
+        assert gm.cos == original.cos and gm.indicator == rg.network_indicator(original.indicator, original.name)
         assert gm.correlation == original.correlation and len(gm.components) == len(original.components)
         for ours, theirs in zip(gm.components, original.components):
             assert (ours.average, ours.deviation) == pytest.approx((theirs.average, theirs.deviation))
@@ -84,10 +85,32 @@ def test_new_types_go_to_the_end_of_the_gm_type_section(tmp_path: Path) -> None:
     start = old.index(b"[GM TYPE]")
     end = old.index(b"[]", start)
     assert new[:end] == old[:end]  # the existing types are unchanged
-    assert new[end].startswith(b"#General Number:5 GMtype:'Example cooker' Indicator:'cooker' CosPhi:0,95 ")
+    assert new[end].startswith(b"#General Number:5 GMtype:'Example cooker' Indicator:'Device' CosPhi:0,95 ")
     assert new[end + 1].startswith(b"#GM1 Average:60 StandardDeviation:20 ")
     assert [line[:12] for line in new[end + 2 : end + 5]] == [b"#WorkDays1 f", b"#WeekendDays", b"#Months1 f1:"]
     assert new[end + 5] == b"[]"
+
+
+@pytest.mark.parametrize(
+    ("xlsx", "gnf"),
+    [("Koken", "Device"), ("Apparaat", "Device"), ("EV", "EV"), ("HP", "HP"), ("WP", "HP"),
+     ("Belasting", "Load"), ("koken", "Device"), (" wp ", "HP"), ("ev", "EV"),
+     ("Device", "Device"), ("Load", "Load"), ("PV", "PV"), ("", "")],
+)  # fmt: skip
+def test_indicators_are_translated(xlsx: str, gnf: str) -> None:
+    assert rg.network_indicator(xlsx, "x") == gnf
+
+
+def test_unknown_indicator_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    row = {**make_examples.gm_xlsx_row("Example cooker"), "Indicator": "Fornuis"}
+    columns = make_examples.xlsx_columns()
+    xlsx = make_examples.write_xlsx(tmp_path / "f.xlsx", [columns, [row.get(c) for c in columns]])
+    code, out = run(tmp_path, {"Example home 2": [["Example cooker", 7.5]]}, xlsx=(xlsx,))
+    assert code == 1 and not out.exists()
+    assert "indicator 'Fornuis'" in capsys.readouterr().err
+    # an unknown indicator of a GM that is not added does not matter
+    code, out = run(tmp_path, {"Example home 2": [["Example household"]]}, xlsx=(xlsx,), name="ok")
+    assert code == 0
 
 
 def test_unused_xlsx_gms_are_not_added(tmp_path: Path) -> None:

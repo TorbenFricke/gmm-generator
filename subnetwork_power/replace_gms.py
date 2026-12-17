@@ -61,6 +61,20 @@ DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 KW_PER_MW = 1000.0
 
 _SECTION_RE = re.compile(r"^\[(.*)\]$")
+#: xlsx ``Indicator`` (case ignored) -> ``Indicator`` in the network file. Values that the network file
+#: uses itself are kept as they are; any other indicator stops the script.
+INDICATORS = {
+    "koken": "Device",
+    "apparaat": "Device",
+    "ev": "EV",
+    "hp": "HP",
+    "wp": "HP",
+    "belasting": "Load",
+    "device": "Device",
+    "load": "Load",
+    "pv": "PV",
+}
+
 _HEX_NAME_RE = re.compile(r"\$((?:[0-9A-Fa-f]{2})+)")
 
 
@@ -191,12 +205,30 @@ def _factor_line(tag: str, values: Iterable[float]) -> str:
     return f"#{tag} " + " ".join(f"f{i}:{_format_number(v)}" for i, v in enumerate(values, start=1)) + " "
 
 
+def network_indicator(indicator: str, gm_name: str) -> str:
+    """The network file's ``Indicator`` for an xlsx ``Indicator`` (see ``INDICATORS``); "" stays "".
+
+    Raises ``ValueError`` for an indicator that has no translation.
+    """
+    if not indicator.strip():
+        return ""
+    translated = INDICATORS.get(indicator.strip().casefold())
+    if translated is None:
+        known = ", ".join(sorted({k.capitalize() if len(k) > 3 else k.upper() for k in INDICATORS}))
+        raise ValueError(f"GM {gm_name!r} has indicator {indicator!r}, which has no translation (known: {known})")
+    return translated
+
+
 def gm_type_lines(number: int, gm: GmType) -> list[str]:
-    """The ``[GM TYPE]`` lines (without line ending) that define ``gm`` as type ``number``."""
+    """The ``[GM TYPE]`` lines (without line ending) that define ``gm`` as type ``number``.
+
+    The ``Indicator`` is translated to the value the network file uses (see :func:`network_indicator`).
+    """
     name = gm.name.replace("'", "''")
     general = f"#General Number:{number} GMtype:'{name}' "
-    if gm.indicator:
-        general += f"Indicator:'{gm.indicator.replace(chr(39), chr(39) * 2)}' "
+    indicator = network_indicator(gm.indicator, gm.name)
+    if indicator:
+        general += f"Indicator:'{indicator}' "
     general += f"CosPhi:{_format_number(gm.cos if gm.cos is not None else 1.0)} "
     if gm.correlation:
         general += f"Correlation:{_format_number(gm.correlation)} "

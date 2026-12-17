@@ -189,6 +189,18 @@ end of the `[GM TYPE]` section:
 - It gets the next free type number, in the order the GMs first appear in the JSON file.
 - It gets its distributions (`#GM1` to `#GM4`, with their day and month factors), and its trend,
   correlation, `Cos` and `Indicator` if the xlsx file has them.
+- The `Indicator` is translated to the value the network file uses (upper or lower case does not
+  matter):
+
+  | xlsx | Network file |
+  | --- | --- |
+  | `Koken`, `Apparaat` | `Device` |
+  | `EV` | `EV` |
+  | `HP`, `WP` | `HP` |
+  | `Belasting` | `Load` |
+
+  `Device`, `Load` and `PV` are kept as they are. Any other indicator stops the script, with
+  nothing written.
 - Only GMs that a connection in the JSON file uses are added.
 
 The new network file then holds these definitions, so `simultaneous_power.py` needs no xlsx file for
